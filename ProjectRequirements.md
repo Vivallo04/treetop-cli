@@ -859,7 +859,7 @@ Goal: an agent can answer "what is using my machine?" accurately, without
 scraping a TUI.
 - [x] `--json` snapshot mode with versioned schema (`schema_version: 1`)
 - [x] `--top`, `--sort`, `--filter`, `--no-cmd` (secret-safe), `--sample-ms`
-- [ ] `--watch` NDJSON stream (`--interval`, `--count`) so agents can observe over time
+- [x] `--watch` NDJSON stream (`--interval`, `--count`) so agents can observe over time
 - [ ] `treetop schema` prints the JSON Schema; schema file checked in and tested
 - [ ] App rollup (`--group-by app|user|tree`): merge helper processes into one entry (e.g. all browser renderers → "Firefox"); same grouping available in the TUI
 - [ ] Agent-aware rollup: recognise coding-agent trees (agent + spawned MCP servers, language servers, dev servers) and label them

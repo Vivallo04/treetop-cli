@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **`--json` snapshot mode** - prints one versioned JSON snapshot (`schema_version: 1`) and exits, for scripts and AI agents; supports `--top`, `--sort memory|cpu|name`, `--filter`, `--no-cmd` and `--sample-ms`
+- **`--watch` NDJSON stream** - with `--json`, emits one compact snapshot per line every `--interval-ms` (default 2000) until interrupted or `--count` is reached; exits cleanly when the reader closes the pipe
 
 ## [0.2.1] - 2026-12-09
 

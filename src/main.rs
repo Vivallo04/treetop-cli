@@ -77,6 +77,19 @@ struct Cli {
     #[arg(long, value_name = "MS", requires = "json", default_value_t = 500)]
     sample_ms: u64,
 
+    /// With --json: keep sampling and print one compact JSON snapshot per
+    /// line (NDJSON) until interrupted or --count is reached.
+    #[arg(long, default_value_t = false, requires = "json")]
+    watch: bool,
+
+    /// With --watch: milliseconds between snapshots.
+    #[arg(long, value_name = "MS", requires = "watch", default_value_t = 2000)]
+    interval_ms: u64,
+
+    /// With --watch: stop after N snapshots.
+    #[arg(long, value_name = "N", requires = "watch")]
+    count: Option<u64>,
+
     /// Run headless performance capture without interactive terminal.
     #[arg(long, default_value_t = false)]
     perf_capture: bool,
@@ -214,15 +227,33 @@ fn run_json_snapshot(cli: &Cli) -> Result<()> {
     // CPU percentages are deltas between two refreshes; sysinfo needs a
     // minimum gap between them to report anything meaningful.
     let mut collector = system::collector::Collector::new();
-    let wait = Duration::from_millis(cli.sample_ms).max(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-    std::thread::sleep(wait);
-    let snapshot = collector.refresh();
+    let first_wait = Duration::from_millis(cli.sample_ms).max(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+    std::thread::sleep(first_wait);
 
-    let doc = export::JsonSnapshot::from_snapshot(&snapshot, &opts);
     let mut out = std::io::stdout().lock();
-    serde_json::to_writer_pretty(&mut out, &doc)?;
-    writeln!(out)?;
-    Ok(())
+
+    if !cli.watch {
+        let doc = export::JsonSnapshot::from_snapshot(&collector.refresh(), &opts);
+        serde_json::to_writer_pretty(&mut out, &doc)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+
+    let interval = Duration::from_millis(cli.interval_ms).max(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+    let mut emitted: u64 = 0;
+    loop {
+        let doc = export::JsonSnapshot::from_snapshot(&collector.refresh(), &opts);
+        let line = serde_json::to_string(&doc)?;
+        // A closed pipe (e.g. `| head -n 3`) is a normal way to stop.
+        if writeln!(out, "{line}").and_then(|_| out.flush()).is_err() {
+            return Ok(());
+        }
+        emitted += 1;
+        if cli.count.is_some_and(|n| emitted >= n) {
+            return Ok(());
+        }
+        std::thread::sleep(interval);
+    }
 }
 
 fn run_perf_capture(config: config::Config, cli: &Cli) -> Result<()> {
