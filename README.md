@@ -7,12 +7,12 @@
 
 ## Features
 
-- Linux/macOS/Windows support
+- Linux/macOS/Windows support (FreeBSD and other Unix-likes build with core features)
 - Treemap-based process visualization
 - Sort modes: memory, cpu, name
 - Filtering, zoom in/out, and process detail panel
 - Multiple color modes (name, memory, cpu, user, group, mono)
-- Theme cycling (vivid, pastel, light)
+- Theme cycling (dark, vivid, light, colorblind)
 - Config file support (`~/.config/treetop/config.toml`)
 - Customizable keybinds with in-app help overlay (`?`)
 - Optional perf tracing instrumentation and headless perf capture
@@ -112,7 +112,7 @@ border_style = "thin"            # thin | thick | none
 animation_frames = 5
 
 [colors]
-theme = "vivid"                  # vivid | pastel | light
+theme = "vivid"                  # dark | vivid | light | colorblind
 heat_low = "#475569"
 heat_mid = "#f97316"
 heat_high = "#ec4899"
