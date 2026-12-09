@@ -844,8 +844,8 @@ Run on all 3 platforms in CI. Use `sysinfo` mock for deterministic tests, real `
 ### v0.3 — Machine-readable & agent-friendly
 Coding agents and scripts cannot drive a full-screen TUI, but they can consume
 structured output. This phase makes treetop's data usable outside the UI.
-- [ ] `--json` / `--once` snapshot mode (process tree, memory, CPU, grouping) — promoted from Phase 4 "JSON export"
-- [ ] Stable, documented JSON schema (versioned) for scripting and agents
+- [x] `--json` snapshot mode (process tree, memory, CPU, grouping) — promoted from Phase 4 "JSON export"
+- [x] Stable, documented JSON schema (versioned) for scripting and agents (`schema_version: 1`, see README)
 - [ ] `treetop mcp` — MCP server exposing list/tree/top-N tools; kill only with explicit confirmation
 - [ ] Roll up agent/tool process trees (e.g. an agent plus its spawned MCP servers and language servers) into one block
 

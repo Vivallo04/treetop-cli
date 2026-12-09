@@ -5,6 +5,12 @@ All notable changes to **Treetop** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`--json` snapshot mode** - prints one versioned JSON snapshot (`schema_version: 1`) and exits, for scripts and AI agents; supports `--top`, `--sort memory|cpu|name`, `--filter`, `--no-cmd` and `--sample-ms`
+
 ## [0.2.1] - 2026-12-09
 
 ### Added
@@ -81,6 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`proptest` property-based tests** for treemap algorithm invariants
 - **Architecture boundary tests** ensuring lib crate does not import from binary crate
 
+[Unreleased]: https://github.com/Vivallo04/treetop-cli/compare/v0.2.1...HEAD
 [0.2.1]: https://github.com/Vivallo04/treetop-cli/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Vivallo04/treetop-cli/compare/523cf1c...v0.2.0
 [0.1.0]: https://github.com/Vivallo04/treetop-cli/tree/523cf1c

@@ -73,6 +73,27 @@ cargo run --features perf-tracing -- \
 	--perf-output target/perf/perf_spans.jsonl
 ```
 
+## JSON output (scripts and AI agents)
+
+`treetop --json` takes one snapshot, prints it as JSON and exits. No terminal UI, so it works in pipes, scripts, CI and coding agents.
+
+```bash
+treetop --json --top 10                 # 10 biggest processes by memory
+treetop --json --sort cpu --top 5       # busiest processes
+treetop --json --filter node --no-cmd   # only matching processes, without command lines
+treetop --json | jq '.processes[0]'     # biggest process
+```
+
+| Flag | Meaning |
+|---|---|
+| `--top N` | Keep the first N processes after sorting |
+| `--sort memory\|cpu\|name` | Sort order (default `memory`) |
+| `--filter TEXT` | Case-insensitive match on name or command line |
+| `--no-cmd` | Omit command lines (they can contain tokens or other secrets) |
+| `--sample-ms MS` | CPU sampling window (default 500 ms); CPU usage needs two samples |
+
+The document has a `schema_version` (currently `1`); it changes only on breaking changes, and new fields may be added within a version. Top-level keys: `schema_version`, `treetop_version`, `timestamp_unix_ms`, `system` (memory, swap, CPU, load average, process count), `matched_process_count`, `truncated` and `processes`. Each process has `pid`, `ppid`, `name`, `command`, `memory_bytes`, `subtree_memory_bytes` (process plus descendants, what the treemap sizes by), `cpu_percent`, `state`, `user_id`, `group_name`, `priority`, `io_read_bytes`, `io_write_bytes` and `children`. Values the platform cannot provide are `null`.
+
 ## Controls
 
 Default keybinds:

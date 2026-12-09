@@ -2,6 +2,7 @@ mod action;
 mod app;
 mod config;
 mod event;
+mod export;
 mod format;
 #[cfg(feature = "perf-tracing")]
 mod perf;
@@ -44,6 +45,38 @@ struct Cli {
     #[arg(long)]
     color: Option<String>,
 
+    /// Print one snapshot as JSON to stdout and exit (for scripts and agents).
+    #[arg(long, default_value_t = false)]
+    json: bool,
+
+    /// With --json: keep only the first N processes after sorting.
+    #[arg(long, value_name = "N", requires = "json")]
+    top: Option<usize>,
+
+    /// With --json: only processes whose name or command contains TEXT
+    /// (case-insensitive).
+    #[arg(long, value_name = "TEXT", requires = "json")]
+    filter: Option<String>,
+
+    /// With --json: sort by memory (default), cpu or name.
+    #[arg(
+        long,
+        value_name = "KEY",
+        requires = "json",
+        default_value = "memory",
+        value_parser = ["memory", "mem", "cpu", "name"]
+    )]
+    sort: String,
+
+    /// With --json: omit command lines, which can contain secrets.
+    #[arg(long, default_value_t = false, requires = "json")]
+    no_cmd: bool,
+
+    /// With --json: CPU sampling window in milliseconds. CPU usage needs two
+    /// samples, so this is how long the snapshot takes.
+    #[arg(long, value_name = "MS", requires = "json", default_value_t = 500)]
+    sample_ms: u64,
+
     /// Run headless performance capture without interactive terminal.
     #[arg(long, default_value_t = false)]
     perf_capture: bool,
@@ -74,6 +107,10 @@ async fn main() -> Result<()> {
 
     if cli.perf_capture {
         return run_perf_capture(config, &cli);
+    }
+
+    if cli.json {
+        return run_json_snapshot(&cli);
     }
 
     let mut terminal = ratatui::init();
@@ -160,6 +197,32 @@ fn load_config_for_cli(cli: &Cli) -> config::Config {
     }
 
     config
+}
+
+fn run_json_snapshot(cli: &Cli) -> Result<()> {
+    use std::io::Write;
+
+    let sort = export::ExportSort::parse(&cli.sort)
+        .ok_or_else(|| eyre!("--sort must be one of: memory, cpu, name"))?;
+    let opts = export::ExportOptions {
+        top: cli.top,
+        filter: cli.filter.clone(),
+        sort,
+        omit_command: cli.no_cmd,
+    };
+
+    // CPU percentages are deltas between two refreshes; sysinfo needs a
+    // minimum gap between them to report anything meaningful.
+    let mut collector = system::collector::Collector::new();
+    let wait = Duration::from_millis(cli.sample_ms).max(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+    std::thread::sleep(wait);
+    let snapshot = collector.refresh();
+
+    let doc = export::JsonSnapshot::from_snapshot(&snapshot, &opts);
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer_pretty(&mut out, &doc)?;
+    writeln!(out)?;
+    Ok(())
 }
 
 fn run_perf_capture(config: config::Config, cli: &Cli) -> Result<()> {
