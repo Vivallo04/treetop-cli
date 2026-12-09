@@ -121,6 +121,23 @@ fn render_branding(
     frame.render_widget(Paragraph::new(Line::from(spans)), inner);
 }
 
+/// Pick the most detailed gauge label that fits `width` cells, so narrow
+/// terminals show a complete short label instead of a clipped long one.
+fn fitting_gauge_label(used_mb: u64, total_mb: u64, ratio: f64, width: u16) -> String {
+    let pct = ratio * 100.0;
+    let candidates = [
+        format!("{used_mb}/{total_mb} MB ({pct:.0}%)"),
+        format!("{used_mb}/{total_mb} MB"),
+        format!("{pct:.0}%"),
+    ];
+    let width = width as usize;
+    candidates
+        .iter()
+        .find(|c| c.chars().count() <= width)
+        .unwrap_or(&candidates[2])
+        .clone()
+}
+
 fn render_ram_gauge(
     frame: &mut Frame,
     area: Rect,
@@ -137,6 +154,12 @@ fn render_ram_gauge(
     };
 
     let ram_block = card_block(" RAM Usage ", theme, border_style);
+    let label = fitting_gauge_label(
+        ram_used_mb,
+        ram_total_mb,
+        ram_ratio,
+        ram_block.inner(area).width,
+    );
 
     let gauge = Gauge::default()
         .block(ram_block)
@@ -146,12 +169,7 @@ fn render_ram_gauge(
                 .bg(theme.gauge_unfilled),
         )
         .ratio(ram_ratio)
-        .label(format!(
-            "{}/{} MB ({:.0}%)",
-            ram_used_mb,
-            ram_total_mb,
-            ram_ratio * 100.0
-        ));
+        .label(label);
 
     frame.render_widget(gauge, area);
 }
@@ -174,11 +192,11 @@ fn render_swap_gauge(
     let swap_block = card_block(" SWAP Usage ", theme, border_style);
 
     let label = if snapshot.swap_total > 0 {
-        format!(
-            "{}/{} MB ({:.0}%)",
+        fitting_gauge_label(
             swap_used_mb,
             swap_total_mb,
-            swap_ratio * 100.0
+            swap_ratio,
+            swap_block.inner(area).width,
         )
     } else {
         "N/A".to_string()
@@ -219,4 +237,27 @@ fn render_cpu_sparkline(
         .style(Style::default().fg(theme.sparkline_color));
 
     frame.render_widget(sparkline, area);
+}
+
+#[cfg(test)]
+mod gauge_label_tests {
+    use super::fitting_gauge_label;
+
+    #[test]
+    fn full_label_when_wide() {
+        assert_eq!(
+            fitting_gauge_label(452, 16087, 0.028, 40),
+            "452/16087 MB (3%)"
+        );
+    }
+
+    #[test]
+    fn drops_percent_when_narrow() {
+        assert_eq!(fitting_gauge_label(452, 16087, 0.028, 14), "452/16087 MB");
+    }
+
+    #[test]
+    fn percent_only_when_very_narrow() {
+        assert_eq!(fitting_gauge_label(452, 16087, 0.028, 8), "3%");
+    }
 }

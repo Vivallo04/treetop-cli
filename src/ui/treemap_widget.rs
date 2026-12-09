@@ -148,17 +148,16 @@ impl<'a> Widget for TreemapWidget<'a> {
 }
 
 fn tile_rect(area: Rect, logical: &crate::treemap::node::LayoutRect) -> Option<Rect> {
+    // Round both edges (not origin + size independently) so tiles that share
+    // an edge in layout space also share it in cell space: no 1-cell gaps or
+    // overlaps from accumulated rounding error.
     let x = area.x + logical.x.round() as u16;
     let y = area.y + logical.y.round() as u16;
-    let w = logical.width.round() as u16;
-    let h = logical.height.round() as u16;
+    let x2 = area.x + (logical.x + logical.width).round() as u16;
+    let y2 = area.y + (logical.y + logical.height).round() as u16;
 
-    if w == 0 || h == 0 {
-        return None;
-    }
-
-    let x2 = (x + w).min(area.x + area.width);
-    let y2 = (y + h).min(area.y + area.height);
+    let x2 = x2.min(area.x + area.width);
+    let y2 = y2.min(area.y + area.height);
     if x >= x2 || y >= y2 {
         return None;
     }
@@ -487,6 +486,53 @@ mod tests {
         let buf = render_test_buffer(&rects, usize::MAX, area, 99, 99);
         let seam_symbol = buf.cell((4, 1)).unwrap().symbol();
         assert_eq!(seam_symbol, "│");
+    }
+
+    #[test]
+    fn fractional_edges_leave_no_gap_between_tiles() {
+        // x=0.4,w=10.4 -> right edge 10.8; next tile starts at 10.8.
+        // Rounding origin and size separately used to give [0,10) and [11,..),
+        // leaving column 10 unpainted.
+        let area = Rect::new(0, 0, 30, 6);
+        let left = tile_rect(area, &LayoutRect::new(0.4, 0.0, 10.4, 6.0)).unwrap();
+        let right = tile_rect(area, &LayoutRect::new(10.8, 0.0, 19.2, 6.0)).unwrap();
+        assert_eq!(left.x + left.width, right.x);
+        assert_eq!(right.x + right.width, 30);
+
+        let top = tile_rect(area, &LayoutRect::new(0.0, 0.4, 30.0, 2.4)).unwrap();
+        let bottom = tile_rect(area, &LayoutRect::new(0.0, 2.8, 30.0, 3.2)).unwrap();
+        assert_eq!(top.y + top.height, bottom.y);
+    }
+
+    #[test]
+    fn every_cell_is_covered_for_fractional_layout() {
+        let area = Rect::new(0, 0, 61, 17);
+        // Columns of uneven fractional widths, each split into uneven rows.
+        let widths = [13.37, 9.91, 17.23, 7.77, 12.72];
+        let mut rects = Vec::new();
+        let mut x = 0.0;
+        for w in widths {
+            let heights = [5.55, 3.33, 8.12];
+            let mut y = 0.0;
+            for h in heights {
+                rects.push(LayoutRect::new(x, y, w, h));
+                y += h;
+            }
+            x += w;
+        }
+        let mut covered = vec![false; (area.width * area.height) as usize];
+        for r in &rects {
+            if let Some(t) = tile_rect(area, r) {
+                for cy in t.y..t.y + t.height {
+                    for cx in t.x..t.x + t.width {
+                        let idx = (cy * area.width + cx) as usize;
+                        assert!(!covered[idx], "overlap at ({cx},{cy})");
+                        covered[idx] = true;
+                    }
+                }
+            }
+        }
+        assert!(covered.iter().all(|c| *c), "gap left in treemap area");
     }
 
     #[test]
