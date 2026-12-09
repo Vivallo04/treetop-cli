@@ -810,7 +810,9 @@ Run on all 3 platforms in CI. Use `sysinfo` mock for deterministic tests, real `
 
 ## 13. Roadmap
 
-### Phase 1 — MVP (v0.1)
+> Status reviewed 2026-12-09. Phases 1–3 shipped in v0.1.0 / v0.2.0; see `docs/CHANGELOG.md`.
+
+### Phase 1 — MVP (v0.1) ✅ shipped
 - [x] Basic squarified treemap rendering
 - [x] Live process data via `sysinfo`
 - [x] Keyboard navigation (arrow keys, q to quit)
@@ -818,28 +820,50 @@ Run on all 3 platforms in CI. Use `sysinfo` mock for deterministic tests, real `
 - [x] Header bar with system summary
 - [x] Linux + macOS + Windows builds in CI
 
-### Phase 2 — Usable (v0.2)
-- [ ] Process filter (`/` to search)
-- [ ] Kill process (`k` / `K`)
-- [ ] Detail panel for selected process
-- [ ] Config file support
-- [ ] Multiple color modes
-- [ ] Mouse click to select
+### Phase 2 — Usable (v0.2) ✅ shipped
+- [x] Process filter (`/` to search)
+- [x] Kill process (`k` / `K`)
+- [x] Detail panel for selected process
+- [x] Config file support (TOML, remappable keybinds)
+- [x] Multiple color modes
+- [x] Mouse click to select
 
-### Phase 3 — Polished (v0.3)
-- [ ] Zoom into process groups (Enter/Escape)
-- [ ] Animated transitions between layouts
-- [ ] Sparkline history per process
-- [ ] Process tree hierarchy (nested treemaps)
-- [ ] Theme support (dark, light, colorblind)
+### Phase 3 — Polished ✅ shipped (pulled into v0.1/v0.2)
+- [x] Zoom into process groups (Enter/Escape)
+- [x] Animated transitions between layouts
+- [x] Sparkline history per process
+- [x] Process tree hierarchy (subtree sizing + zoom)
+- [x] Theme support (Vivid, Pastel, Light)
+- [ ] ~~Nested recursive treemaps~~ — dropped in v0.2.0 (poor legibility at terminal sizes)
+- [ ] Colorblind-safe theme — still open
 
-### Phase 4 — Ecosystem (v1.0)
+### v0.2.1 — Patch (next release)
+- [x] Exclude kernel threads to fix Linux RSS double-counting (#3, merged)
+- [x] Fallback platform layer so FreeBSD / other Unix-likes build (#4)
+- [x] FreeBSD `cargo check` in CI
+- [ ] Bump version, tag `v0.2.1`, publish to crates.io + GitHub release
+
+### v0.3 — Machine-readable & agent-friendly
+Coding agents and scripts cannot drive a full-screen TUI, but they can consume
+structured output. This phase makes treetop's data usable outside the UI.
+- [ ] `--json` / `--once` snapshot mode (process tree, memory, CPU, grouping) — promoted from Phase 4 "JSON export"
+- [ ] Stable, documented JSON schema (versioned) for scripting and agents
+- [ ] `treetop mcp` — MCP server exposing list/tree/top-N tools; kill only with explicit confirmation
+- [ ] Roll up agent/tool process trees (e.g. an agent plus its spawned MCP servers and language servers) into one block
+- [ ] Colorblind-safe theme
+
+### v0.4 — Modern workloads
+- [ ] GPU / VRAM monitoring: NVIDIA via NVML, Apple Silicon unified memory — priority raised for local LLM runtimes (Ollama, llama.cpp, vLLM)
+- [ ] Container-aware grouping (Docker, Podman, dev containers, cgroup v2 slices)
+- [ ] Richer BSD support (priority / I/O via `sysctl` / `kvm`) beyond the fallback layer
+
+### v1.0 — Distribution
 - [ ] Homebrew formula, AUR package, Scoop manifest
-- [ ] Plugin system for custom data sources
-- [ ] GPU monitoring (NVIDIA via NVML)
-- [ ] Container-aware (Docker, Podman) process grouping
-- [ ] JSON export mode for scripting
-- [ ] Remote monitoring via SSH piping
+- [ ] `cargo-binstall` metadata (cheap; uses existing release artifacts)
+
+### Deprioritized / reframed
+- ~~Plugin system for custom data sources~~ — high cost; JSON output + MCP mode covers most extensibility needs
+- ~~Remote monitoring via SSH piping~~ — `ssh host treetop` already works; scripted remote use is covered by `ssh host treetop --json`
 
 ---
 

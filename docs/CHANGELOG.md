@@ -5,7 +5,22 @@ All notable changes to **Treetop** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - 2025-02-22
+## [Unreleased]
+
+### Added
+
+- **Fallback platform layer** - builds on FreeBSD and other Unix-likes without dedicated introspection (#4); cgroup/priority/I/O extras report as unavailable while core process data still comes from `sysinfo`
+- **FreeBSD CI check** - `cargo check --target x86_64-unknown-freebsd` guards against regressions
+
+### Fixed
+
+- **Linux RSS double-counting** - kernel threads are excluded from process enumeration so totals no longer over-count memory (#3)
+
+### Changed
+
+- Release workflow produces consistently named, packaged artifacts per target
+
+## [0.2.0] - 2026-02-22
 
 ### Added
 
@@ -39,7 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Nested recursive treemap** (`nested-treemap` feature flag) - implemented but removed due to poor visual quality at typical terminal sizes
 
-## [0.1.0] - 2025-02-13
+## [0.1.0] - 2026-02-10
 
 ### Added
 
@@ -64,5 +79,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`proptest` property-based tests** for treemap algorithm invariants
 - **Architecture boundary tests** ensuring lib crate does not import from binary crate
 
-[0.2.0]: https://github.com/Vivallo04/treetop-cli/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/Vivallo04/treetop-cli/releases/tag/v0.1.0
+[Unreleased]: https://github.com/Vivallo04/treetop-cli/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Vivallo04/treetop-cli/compare/v0.1...v0.2.0
+[0.1.0]: https://github.com/Vivallo04/treetop-cli/releases/tag/v0.1

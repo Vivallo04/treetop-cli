@@ -7,7 +7,7 @@
 
 ## Features
 
-- Linux/macOS/Windows support
+- Linux/macOS/Windows support (FreeBSD and other Unix-likes build with core features)
 - Treemap-based process visualization
 - Sort modes: memory, cpu, name
 - Filtering, zoom in/out, and process detail panel
