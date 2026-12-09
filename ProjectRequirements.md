@@ -838,8 +838,7 @@ Run on all 3 platforms in CI. Use `sysinfo` mock for deterministic tests, real `
 
 ### v0.2.1 — Patch (next release)
 - [x] Stop enumerating per-process threads as processes to fix Linux RSS double-counting (#3, merged)
-- [x] Fallback platform layer so FreeBSD / other Unix-likes build (#4)
-- [x] FreeBSD `cargo check` in CI
+- [x] Generic fallback so non-target Unix-likes still compile (#4); supported platforms remain Linux, macOS, Windows
 - [x] Bump version, tag `v0.2.1`, publish to crates.io + GitHub release
 
 ### v0.3 — Machine-readable & agent-friendly
@@ -853,7 +852,6 @@ structured output. This phase makes treetop's data usable outside the UI.
 ### v0.4 — Modern workloads
 - [ ] GPU / VRAM monitoring: NVIDIA via NVML, Apple Silicon unified memory — priority raised for local LLM runtimes (Ollama, llama.cpp, vLLM)
 - [ ] Container-aware grouping (Docker, Podman, dev containers, cgroup v2 slices)
-- [ ] Richer BSD support (priority / I/O via `sysctl` / `kvm`) beyond the fallback layer
 
 ### v1.0 — Distribution
 - [ ] Homebrew formula, AUR package, Scoop manifest

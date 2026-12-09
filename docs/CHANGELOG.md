@@ -9,8 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Fallback platform layer** - builds on FreeBSD and other Unix-likes without dedicated introspection (#4); cgroup/priority/I/O extras report as unavailable while core process data still comes from `sysinfo`
-- **FreeBSD CI check** - `cargo check --target x86_64-unknown-freebsd` guards against regressions
+- **Generic platform fallback** - the crate no longer fails to compile on operating systems other than Linux, macOS and Windows (#4); platform-specific extras report as unavailable there. Linux, macOS and Windows remain the supported platforms
 
 ### Fixed
 
