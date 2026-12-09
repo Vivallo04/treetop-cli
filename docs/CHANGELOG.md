@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Linux RSS double-counting** - per-process threads (tasks) are no longer enumerated as separate processes, so totals no longer over-count memory (#3)
+- **Windows stack overflow** - a process reported as its own parent (Windows' System Idle Process, PID 0) made the process tree cyclic and subtree sizing recursed forever; self-links are now dropped and subtree sizing is iterative and cycle-safe (also safe for very deep trees)
 - **Treemap gaps at fractional sizes** - tile edges are now rounded edge-by-edge instead of origin + size, so adjacent tiles always share a seam; previously some terminal sizes (e.g. 80x24) showed blank 1-cell strips and broken seams between tiles
 - **Clipped gauge labels** - RAM/SWAP labels pick the most detailed text that fits (`used/total MB (pct%)` → `used/total MB` → `pct%`) instead of being cut mid-word on narrow terminals
 
