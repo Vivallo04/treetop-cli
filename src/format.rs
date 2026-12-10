@@ -18,6 +18,16 @@ pub fn truncate_unicode(s: &str, max_width: usize) -> String {
     result
 }
 
+/// Lifetime CPU time: `4.2s`, `3m05s`, `1h02m`.
+pub fn format_cpu_time(ms: u64) -> String {
+    let secs = ms / 1000;
+    match secs {
+        s if s >= 3600 => format!("{}h{:02}m", s / 3600, (s % 3600) / 60),
+        s if s >= 60 => format!("{}m{:02}s", s / 60, s % 60),
+        _ => format!("{:.1}s", ms as f64 / 1000.0),
+    }
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * 1024;

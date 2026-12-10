@@ -173,6 +173,32 @@ fn build_lines<'a>(view: &ActivityView, theme: &Theme, recent: usize) -> Vec<Lin
     }
     lines.push(Line::from(""));
 
+    if !view.agents.is_empty() {
+        lines.push(heading(
+            &format!("Coding agents ({})", view.agents.len()),
+            theme,
+        ));
+        for a in view.agents.iter().take(4) {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("   {:<18}", format!("{} [{}]", a.agent, a.root_pid)),
+                    Style::default().fg(theme.text_primary),
+                ),
+                Span::styled(
+                    format!(
+                        " {:>3} procs  {:>9}  cpu {:>7}  {:>4.0}%",
+                        a.process_count,
+                        mb(a.memory_bytes),
+                        crate::format::format_cpu_time(a.cpu_time_ms),
+                        a.cpu_percent
+                    ),
+                    Style::default().fg(theme.text_secondary),
+                ),
+            ]));
+        }
+        lines.push(Line::from(""));
+    }
+
     lines.push(heading("Awaiting confirmation", theme));
     if view.pending.is_empty() {
         lines.push(Line::from(Span::styled(

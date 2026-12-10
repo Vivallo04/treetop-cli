@@ -170,6 +170,7 @@ impl Server {
             "recent_actions" => self.recent_actions(&args),
             "find_port" => self.find_port(&args),
             "await_approval" => self.await_approval(&args),
+            "agent_usage" => self.agent_usage(&args),
             _ => return Err((-32602, format!("unknown tool: {name}"))),
         };
         Ok(match outcome {
@@ -527,6 +528,28 @@ impl Server {
         serde_json::to_value(&report).map_err(|e| e.to_string())
     }
 
+    fn agent_usage(&mut self, args: &Value) -> Result<Value, String> {
+        let root = match args.get("agent_root_pid") {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or("agent_root_pid must be a non-negative integer")?,
+            ),
+        };
+        let snap = self.snapshot();
+        let mut rows = crate::export::agent_usage(&snap);
+        if let Some(pid) = root {
+            rows.retain(|r| r.root_pid == pid);
+            if rows.is_empty() {
+                return Err(format!(
+                    "no coding agent with root pid {pid}; call agent_usage without arguments to list them"
+                ));
+            }
+        }
+        Ok(json!({ "agents": rows }))
+    }
+
     fn find_port(&mut self, args: &Value) -> Result<Value, String> {
         let port = match args.get("port") {
             None => None,
@@ -735,6 +758,15 @@ fn tool_definitions() -> Value {
             "annotations": read_only,
         },
         {
+            "name": "agent_usage",
+            "title": "Coding agent usage",
+            "description": "Resource use of each running coding agent (Claude Code, Codex, Cursor, Gemini CLI, ...) and everything it spawned: process count, memory now and peak, lifetime CPU time, CPU %, listening ports, the busiest descendant, and a breakdown by role (mcp_server, language_server, dev_server, llm_runtime, other). Pass agent_root_pid to show one agent.",
+            "inputSchema": {"type": "object", "properties": {
+                "agent_root_pid": {"type": "integer", "minimum": 0, "description": "Only this agent (agent_root_pid from other tools)"},
+            }, "additionalProperties": false},
+            "annotations": read_only,
+        },
+        {
             "name": "find_port",
             "title": "Find port",
             "description": "Which process listens on a port (\"what is on :3000?\"), or every listening socket when port is omitted. Returns pid, name, app, role, owning agent and container.",
@@ -836,7 +868,7 @@ mod tests {
         let mut s = Server::new();
         let r = call(&mut s, 1, "tools/list", json!({}));
         let tools = r["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         for t in tools {
             let destructive = t["name"] == "execute_action";
             assert_eq!(

@@ -91,6 +91,11 @@ pub struct JsonGroup {
     pub gpu_memory_bytes: u64,
     /// Sum of members' disk read + write rates.
     pub io_rate_bytes_per_sec: u64,
+    /// Sum of members' lifetime CPU time (exited members are not counted).
+    pub cpu_time_ms: u64,
+    /// Sum of members' peak resident memory: an upper bound for the group's
+    /// peak, since members need not peak at the same time.
+    pub peak_memory_bytes: u64,
     /// Largest member by memory.
     pub top_pid: u32,
     /// Member PIDs, largest memory first.
@@ -149,6 +154,10 @@ pub struct JsonProcess {
     /// Disk read + write bytes per second since the previous sample; null
     /// on the first sample or where per-process I/O is unavailable.
     pub io_rate_bytes_per_sec: Option<u64>,
+    /// CPU time used over the process's lifetime, in milliseconds.
+    pub cpu_time_ms: Option<u64>,
+    /// Highest resident memory the process reached; null where unreadable.
+    pub peak_memory_bytes: Option<u64>,
 }
 
 impl JsonSnapshot {
@@ -203,6 +212,8 @@ impl JsonSnapshot {
                     container: p.extras.container.clone(),
                     gpu_memory_bytes: p.extras.gpu_memory_bytes,
                     io_rate_bytes_per_sec: p.extras.io_rate_bytes,
+                    cpu_time_ms: p.extras.cpu_time_ms,
+                    peak_memory_bytes: p.extras.peak_memory_bytes,
                 }
             })
             .collect();
@@ -254,6 +265,8 @@ pub fn build_groups(
             cpu_percent: 0.0,
             gpu_memory_bytes: 0,
             io_rate_bytes_per_sec: 0,
+            cpu_time_ms: 0,
+            peak_memory_bytes: 0,
             top_pid: p.pid,
             pids: Vec::new(),
         });
@@ -262,6 +275,8 @@ pub fn build_groups(
         g.cpu_percent += p.cpu_percent;
         g.gpu_memory_bytes += p.extras.gpu_memory_bytes.unwrap_or(0);
         g.io_rate_bytes_per_sec += p.extras.io_rate_bytes.unwrap_or(0);
+        g.cpu_time_ms += p.extras.cpu_time_ms.unwrap_or(0);
+        g.peak_memory_bytes += p.extras.peak_memory_bytes.unwrap_or(p.memory_bytes);
         members
             .entry(key)
             .or_default()
@@ -310,6 +325,151 @@ pub fn build_groups(
         groups.truncate(n);
     }
     groups
+}
+
+/// Resource use of one coding agent and everything it spawned, for
+/// `treetop agents` and the `agent_usage` MCP tool.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct JsonAgentUsage {
+    /// Human name, e.g. "Claude Code".
+    pub agent: String,
+    /// Stable id, e.g. "claude-code".
+    pub agent_id: String,
+    pub root_pid: u32,
+    /// Seconds since the agent process started.
+    pub uptime_secs: Option<u64>,
+    /// The agent plus every descendant still running.
+    pub process_count: usize,
+    pub memory_bytes: u64,
+    /// Sum of members' peak resident memory (an upper bound for the tree).
+    pub peak_memory_bytes: u64,
+    /// Lifetime CPU time of the processes still running.
+    pub cpu_time_ms: u64,
+    pub cpu_percent: f32,
+    /// Ports the tree listens on.
+    pub listening_ports: Vec<u16>,
+    /// Descendant using the most CPU right now (excluding the agent itself
+    /// when a child is busier).
+    pub busiest_pid: u32,
+    pub busiest_name: String,
+    /// Breakdown by role; processes with no recognised role are "other".
+    pub roles: Vec<JsonRoleUsage>,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct JsonRoleUsage {
+    /// agent, mcp_server, language_server, dev_server, llm_runtime or other.
+    pub role: String,
+    pub process_count: usize,
+    pub memory_bytes: u64,
+    pub cpu_time_ms: u64,
+    pub cpu_percent: f32,
+}
+
+fn role_name(role: Option<ProcessRole>) -> String {
+    role.and_then(|r| serde_json::to_value(r).ok())
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "other".into())
+}
+
+/// One row per coding-agent tree, most memory first.
+pub fn agent_usage(snapshot: &SystemSnapshot) -> Vec<JsonAgentUsage> {
+    let tree = &snapshot.process_tree;
+    let classes = grouping::classify(tree);
+    let mut rows: HashMap<u32, JsonAgentUsage> = HashMap::new();
+    let mut busiest: HashMap<u32, (f32, u32)> = HashMap::new();
+    let mut pids: Vec<&u32> = tree.processes.keys().collect();
+    pids.sort();
+    for pid in pids {
+        let p = &tree.processes[pid];
+        let Some(class) = classes.get(pid) else {
+            continue;
+        };
+        let Some(root) = class.agent_root else {
+            continue;
+        };
+        let Some(root_proc) = tree.processes.get(&root) else {
+            continue;
+        };
+        let id = classes
+            .get(&root)
+            .and_then(|c| c.agent_id)
+            .unwrap_or("agent");
+        let row = rows.entry(root).or_insert_with(|| JsonAgentUsage {
+            agent: grouping::agent_label(id).to_string(),
+            agent_id: id.to_string(),
+            root_pid: root,
+            uptime_secs: root_proc.extras.run_time_secs,
+            process_count: 0,
+            memory_bytes: 0,
+            peak_memory_bytes: 0,
+            cpu_time_ms: 0,
+            cpu_percent: 0.0,
+            listening_ports: Vec::new(),
+            busiest_pid: root,
+            busiest_name: root_proc.name.clone(),
+            roles: Vec::new(),
+        });
+        row.process_count += 1;
+        row.memory_bytes += p.memory_bytes;
+        row.peak_memory_bytes += p.extras.peak_memory_bytes.unwrap_or(p.memory_bytes);
+        row.cpu_time_ms += p.extras.cpu_time_ms.unwrap_or(0);
+        row.cpu_percent += p.cpu_percent;
+        row.listening_ports
+            .extend(p.extras.listening_ports.iter().map(|l| l.port));
+        let role = role_name(class.role);
+        match row.roles.iter_mut().find(|r| r.role == role) {
+            Some(r) => {
+                r.process_count += 1;
+                r.memory_bytes += p.memory_bytes;
+                r.cpu_time_ms += p.extras.cpu_time_ms.unwrap_or(0);
+                r.cpu_percent += p.cpu_percent;
+            }
+            None => row.roles.push(JsonRoleUsage {
+                role,
+                process_count: 1,
+                memory_bytes: p.memory_bytes,
+                cpu_time_ms: p.extras.cpu_time_ms.unwrap_or(0),
+                cpu_percent: p.cpu_percent,
+            }),
+        }
+        if *pid != root {
+            let b = busiest.entry(root).or_insert((-1.0, root));
+            if p.cpu_percent > b.0 {
+                *b = (p.cpu_percent, *pid);
+            }
+        }
+    }
+    let mut out: Vec<JsonAgentUsage> = rows
+        .into_values()
+        .map(|mut r| {
+            let root_cpu = tree.processes[&r.root_pid].cpu_percent;
+            if let Some((cpu, pid)) = busiest.get(&r.root_pid)
+                && *cpu > root_cpu
+            {
+                r.busiest_pid = *pid;
+                r.busiest_name = tree.processes[pid].name.clone();
+            }
+            r.cpu_percent = round2(r.cpu_percent);
+            r.listening_ports.sort_unstable();
+            r.listening_ports.dedup();
+            for role in &mut r.roles {
+                role.cpu_percent = round2(role.cpu_percent);
+            }
+            r.roles.sort_by(|a, b| {
+                b.memory_bytes
+                    .cmp(&a.memory_bytes)
+                    .then(a.role.cmp(&b.role))
+            });
+            r
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.memory_bytes
+            .cmp(&a.memory_bytes)
+            .then(a.root_pid.cmp(&b.root_pid))
+    });
+    out
 }
 
 /// One listening socket with its owner, for `treetop ports` and the

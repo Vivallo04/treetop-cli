@@ -9,6 +9,13 @@ use crate::system::ports::{self, ListenPort, Protocol};
 
 pub struct Platform;
 
+/// `VmHWM` (peak resident set) from `/proc/<pid>/status`, in bytes.
+fn parse_vm_hwm(status: &str) -> Option<u64> {
+    let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
+    let kb: u64 = line.split_whitespace().next()?.parse().ok()?;
+    Some(kb * 1024)
+}
+
 impl PlatformExtensions for Platform {
     fn process_group_name(pid: u32) -> Option<String> {
         // Read /proc/{pid}/cgroup and parse the last path segment
@@ -61,6 +68,11 @@ impl PlatformExtensions for Platform {
             read_bytes: read_bytes?,
             write_bytes: write_bytes?,
         })
+    }
+
+    fn process_peak_memory(pid: u32) -> Option<u64> {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        parse_vm_hwm(&status)
     }
 
     fn listening_ports() -> HashMap<u32, Vec<ListenPort>> {
@@ -221,4 +233,16 @@ fn http_get_unix(path: &str, request_path: &str) -> Option<String> {
     let mut buf = Vec::new();
     stream.take(4 * 1024 * 1024).read_to_end(&mut buf).ok()?;
     String::from_utf8(buf).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vm_hwm_is_read_in_bytes() {
+        let status = "Name:\tcat\nVmPeak:\t  8000 kB\nVmHWM:\t    1536 kB\nVmRSS:\t 1024 kB\n";
+        assert_eq!(parse_vm_hwm(status), Some(1536 * 1024));
+        assert_eq!(parse_vm_hwm("Name:\tkthreadd\n"), None);
+    }
 }

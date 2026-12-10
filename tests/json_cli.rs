@@ -173,7 +173,7 @@ fn mcp_server_handles_a_full_session_over_stdio() {
     send(serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
     let tools = recv();
     assert_eq!(tools["id"], 2, "notification must not produce a response");
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 13);
 
     send(
         serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",

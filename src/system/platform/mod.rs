@@ -13,6 +13,8 @@ pub trait PlatformExtensions {
     fn process_group_name(pid: u32) -> Option<String>;
     fn process_priority(pid: u32) -> Option<i32>;
     fn process_io(pid: u32) -> Option<IoStats>;
+    /// Highest resident memory the process has reached, in bytes.
+    fn process_peak_memory(pid: u32) -> Option<u64>;
     /// Every listening socket on the system, keyed by owning PID.
     fn listening_ports() -> HashMap<u32, Vec<ListenPort>>;
     /// The container a process runs in (Linux only).
@@ -54,6 +56,10 @@ pub fn process_priority(pid: u32) -> Option<i32> {
 
 pub fn process_io(pid: u32) -> Option<IoStats> {
     platform_impl::Platform::process_io(pid)
+}
+
+pub fn process_peak_memory(pid: u32) -> Option<u64> {
+    platform_impl::Platform::process_peak_memory(pid)
 }
 
 pub fn listening_ports() -> HashMap<u32, Vec<ListenPort>> {

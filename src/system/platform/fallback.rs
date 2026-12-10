@@ -19,6 +19,10 @@ impl PlatformExtensions for Platform {
         None
     }
 
+    fn process_peak_memory(_pid: u32) -> Option<u64> {
+        None
+    }
+
     fn process_io(_pid: u32) -> Option<IoStats> {
         None
     }

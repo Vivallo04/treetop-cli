@@ -284,6 +284,8 @@ pub struct ActivityView {
     pub approvals: Vec<AuditEntry>,
     /// Selected row in `approvals`.
     pub selected: usize,
+    /// Running coding agents, most memory first.
+    pub agents: Vec<crate::export::JsonAgentUsage>,
 }
 
 impl App {
@@ -385,6 +387,7 @@ impl App {
             findings: report.findings,
             approvals,
             selected,
+            agents: crate::export::agent_usage(&self.snapshot),
         });
     }
 

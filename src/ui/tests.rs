@@ -458,6 +458,7 @@ fn activity_overlay_fits_small_terminals_by_dropping_old_entries() {
         findings: vec![],
         approvals: Vec::new(),
         selected: 0,
+        agents: Vec::new(),
     };
     let big = render_to_string(110, 50, |frame| {
         crate::ui::activity::render(frame, frame.area(), &view, &make_theme())

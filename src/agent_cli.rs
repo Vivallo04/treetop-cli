@@ -1,5 +1,5 @@
 //! CLI front ends for the agent subcommands: kill, renice, diagnose, wait,
-//! actions, ports.
+//! actions, ports, agents.
 //!
 //! Exit codes: 0 success; 1 refused or failed (policy, token, protected,
 //! denied, signal error, or `--fail-on` threshold reached); 2 usage error
@@ -40,6 +40,25 @@ fn print_json(v: &impl serde::Serialize) -> Result<()> {
         // A reader that stops early (`| head`) is a normal way to stop.
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
         other => Ok(other?),
+    }
+}
+
+/// Write text output, treating a reader that stops early (`| head`) as a
+/// normal way to stop.
+fn emit(text: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        other => Ok(other?),
+    }
+}
+
+/// `1h02m`, `3m05s`, `12s`.
+fn short_duration(secs: u64) -> String {
+    match secs {
+        s if s >= 3600 => format!("{}h{:02}m", s / 3600, (s % 3600) / 60),
+        s if s >= 60 => format!("{}m{:02}s", s / 60, s % 60),
+        s => format!("{s}s"),
     }
 }
 
@@ -367,6 +386,67 @@ pub fn list_actions(config: &Config, limit: usize, as_json: bool) -> Result<i32>
             mb(e.memory_bytes)
         );
     }
+    Ok(0)
+}
+
+/// `treetop agents`: one row per coding-agent tree.
+pub fn agents(as_json: bool) -> Result<i32> {
+    use std::fmt::Write as _;
+    let mut collector = Collector::new();
+    collector.refresh();
+    // CPU % needs two samples.
+    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.max(Duration::from_millis(500)));
+    let snap = collector.refresh();
+    let rows = crate::export::agent_usage(&snap);
+    if as_json {
+        print_json(&json!({ "agents": rows }))?;
+        return Ok(0);
+    }
+    if rows.is_empty() {
+        emit("no coding agents running\n")?;
+        return Ok(0);
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<20} {:>7} {:>7} {:>5}  {:>9} {:>9} {:>8} {:>6}  roles / ports",
+        "agent", "pid", "uptime", "procs", "memory", "peak", "cpu time", "cpu%"
+    );
+    for r in &rows {
+        let mut roles: Vec<String> = r
+            .roles
+            .iter()
+            .filter(|x| x.role != "agent" && x.role != "other")
+            .map(|x| format!("{} {}", x.process_count, x.role.replace('_', " ")))
+            .collect();
+        if !r.listening_ports.is_empty() {
+            let ports: Vec<String> = r.listening_ports.iter().map(|p| format!(":{p}")).collect();
+            roles.push(ports.join(" "));
+        }
+        let _ = writeln!(
+            out,
+            "{:<20} {:>7} {:>7} {:>5}  {:>9} {:>9} {:>8} {:>6.1}  {}",
+            r.agent.chars().take(20).collect::<String>(),
+            r.root_pid,
+            r.uptime_secs
+                .map(short_duration)
+                .unwrap_or_else(|| "-".into()),
+            r.process_count,
+            mb(r.memory_bytes),
+            mb(r.peak_memory_bytes),
+            crate::format::format_cpu_time(r.cpu_time_ms),
+            r.cpu_percent,
+            roles.join(", ")
+        );
+        if r.busiest_pid != r.root_pid && r.cpu_percent >= 50.0 {
+            let _ = writeln!(
+                out,
+                "{:<20} busiest: {} [{}]",
+                "", r.busiest_name, r.busiest_pid
+            );
+        }
+    }
+    emit(&out)?;
     Ok(0)
 }
 

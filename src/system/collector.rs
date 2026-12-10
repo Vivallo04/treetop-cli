@@ -211,6 +211,9 @@ impl Collector {
                     None
                 },
                 io_rate_bytes,
+                cpu_time_ms: Some(process.accumulated_cpu_time()),
+                peak_memory_bytes: platform::process_peak_memory(pid_u32),
+                run_time_secs: Some(process.run_time()),
             };
 
             let info = ProcessInfo {

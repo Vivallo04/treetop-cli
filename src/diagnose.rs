@@ -41,7 +41,7 @@ pub struct Finding {
     pub severity: Severity,
     /// Stable identifier: memory_pressure, swap_pressure, runaway_cpu,
     /// zombies, memory_growth, duplicate_dev_servers, heavy_agent, dominant_app,
-    /// heavy_container, idle_llm_runtime.
+    /// heavy_container, idle_llm_runtime, agent_cpu_hog.
     pub kind: &'static str,
     pub summary: String,
     pub pids: Vec<u32>,
@@ -369,6 +369,74 @@ pub fn analyse(samples: &[SystemSnapshot], duration_ms: u64, self_pid: u32) -> R
         }
     }
 
+    // Coding agents keeping 1.5 or more cores busy (builds, test loops,
+    // watchers they forgot). Renicing keeps the machine responsive without
+    // losing the agent's work.
+    let mut trees: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (pid, c) in &classes {
+        if let Some(root) = c.agent_root
+            && *pid != self_pid
+        {
+            trees.entry(root).or_default().push(*pid);
+        }
+    }
+    let mut roots: Vec<&u32> = trees.keys().collect();
+    roots.sort();
+    for root in roots {
+        let members = &trees[root];
+        let tree_cpu = |s: &SystemSnapshot| -> f32 {
+            members
+                .iter()
+                .filter_map(|m| s.process_tree.processes.get(m))
+                .map(|q| q.cpu_percent)
+                .sum()
+        };
+        if !cpu_samples.iter().all(|s| tree_cpu(s) >= 150.0) {
+            continue;
+        }
+        let avg = |pid: u32| -> f32 {
+            cpu_samples
+                .iter()
+                .filter_map(|s| s.process_tree.processes.get(&pid))
+                .map(|q| q.cpu_percent)
+                .sum::<f32>()
+                / cpu_samples.len() as f32
+        };
+        let Some(busiest) = members
+            .iter()
+            .copied()
+            .max_by(|a, b| avg(*a).total_cmp(&avg(*b)).then(b.cmp(a)))
+        else {
+            continue;
+        };
+        let label = classes
+            .get(root)
+            .and_then(|c| c.agent_id)
+            .map(grouping::agent_label)
+            .unwrap_or("agent");
+        let name = tree
+            .processes
+            .get(&busiest)
+            .map(|p| p.name.as_str())
+            .unwrap_or("?");
+        let cores = tree_cpu(last) / 100.0;
+        let mut pids = vec![busiest];
+        pids.extend(members.iter().copied().filter(|m| *m != busiest).take(9));
+        findings.push(Finding {
+            severity: Severity::Warning,
+            kind: "agent_cpu_hog",
+            summary: format!(
+                "{label} [{root}] keeps {cores:.1} cores busy across {} sample(s); busiest: {name} [{busiest}] at {:.0}%",
+                cpu_samples.len(),
+                avg(busiest)
+            ),
+            pids,
+            suggestion: format!(
+                "lower its priority with `treetop renice {busiest} --nice 10` (dry run) before stopping anything"
+            ),
+        });
+    }
+
     // Local LLM runtimes holding a model while doing nothing.
     for (pid, c) in &classes {
         if c.role != Some(ProcessRole::LlmRuntime) {
@@ -510,6 +578,46 @@ mod tests {
             assert!(k.contains(&want), "missing {want}: {k:?}");
         }
         assert_eq!(r.findings[0].kind, "memory_pressure", "critical first");
+    }
+
+    #[test]
+    fn agent_cpu_hog_points_at_the_busiest_descendant() {
+        let agent = || {
+            let mut a = p(10, 1, "claude", 300, 5.0);
+            a.command = "claude".into();
+            a
+        };
+        let hog = |cpu: f32| {
+            vec![
+                p(1, 0, "init", 1, 0.0),
+                agent(),
+                p(11, 10, "cargo", 90, 20.0),
+                p(12, 10, "rustc", 400, cpu),
+            ]
+        };
+        let r = analyse(
+            &[snap(64000, 8000, hog(390.0)), snap(64000, 8000, hog(390.0))],
+            2000,
+            999,
+        );
+        let f = r
+            .findings
+            .iter()
+            .find(|f| f.kind == "agent_cpu_hog")
+            .expect("agent_cpu_hog");
+        assert_eq!(f.pids[0], 12);
+        assert!(
+            f.suggestion.contains("treetop renice 12"),
+            "{}",
+            f.suggestion
+        );
+        // One busy sample is not enough.
+        let r = analyse(
+            &[snap(64000, 8000, hog(390.0)), snap(64000, 8000, hog(10.0))],
+            2000,
+            999,
+        );
+        assert!(!kinds(&r).contains(&"agent_cpu_hog"));
     }
 
     #[test]
