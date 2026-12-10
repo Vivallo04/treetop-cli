@@ -165,9 +165,9 @@ impl PlatformExtensions for Platform {
     fn gpu_memory() -> HashMap<u32, u64> {
         let mut out = super::nvml::gpu_memory();
         // DRM clients: one fd per client may be duplicated across fds and
-        // processes (fork, dup); count each client id once, for the first
-        // process seen holding it.
-        let mut seen: HashSet<u64> = HashSet::new();
+        // processes (fork, dup); count each client (device + id) once, for
+        // the first process seen holding it.
+        let mut seen: HashSet<crate::system::gpu::DrmClientKey> = HashSet::new();
         let Ok(procs) = std::fs::read_dir("/proc") else {
             return out;
         };

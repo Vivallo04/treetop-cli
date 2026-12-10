@@ -59,7 +59,9 @@ pub struct Collector {
     ports: Cached<HashMap<u32, Vec<ListenPort>>>,
     gpu: Cached<HashMap<u32, u64>>,
     container_names: Cached<HashMap<String, String>>,
-    containers: HashMap<u32, Option<ContainerInfo>>,
+    /// Container per PID, with the process start time it was read for (a
+    /// reused PID is re-read).
+    containers: HashMap<u32, (u64, Option<ContainerInfo>)>,
     /// (read+write bytes, when) at the previous refresh, for I/O rates.
     prev_io: HashMap<u32, (u64, Instant)>,
 }
@@ -174,16 +176,25 @@ impl Collector {
             let status = map_process_status(process.status());
             let io_stats = platform::process_io(pid_u32);
 
-            // A process's cgroup does not change; read it once per PID.
-            let container = self
-                .containers
-                .entry(pid_u32)
-                .or_insert_with(|| platform::process_container(pid_u32))
-                .clone()
-                .map(|mut c| {
-                    c.name = names.get(&c.id).cloned();
-                    c
-                });
+            // A process's cgroup rarely changes: read it once per process
+            // (PID + start time). A runtime moves a new container's init into
+            // its cgroup just after start, so "no container" is re-checked
+            // while the process is young.
+            let started = process.start_time();
+            let young = process.run_time() < 10;
+            let cached = self.containers.get(&pid_u32);
+            let stale = match cached {
+                Some((t, c)) => *t != started || (c.is_none() && young),
+                None => true,
+            };
+            if stale {
+                self.containers
+                    .insert(pid_u32, (started, platform::process_container(pid_u32)));
+            }
+            let container = self.containers[&pid_u32].1.clone().map(|mut c| {
+                c.name = names.get(&c.id).cloned();
+                c
+            });
             let io_rate_bytes = io_stats.and_then(|io| {
                 let total = io.read_bytes + io.write_bytes;
                 next_io.insert(pid_u32, (total, now));

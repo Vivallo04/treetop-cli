@@ -77,19 +77,52 @@ pub fn current_niceness(pid: u32) -> Option<i32> {
 pub fn set_niceness(pid: u32, nice: i8) -> Result<String, String> {
     #[cfg(unix)]
     {
-        let rc = unsafe {
-            libc::setpriority(
-                libc::PRIO_PROCESS,
-                pid as libc::id_t,
-                libc::c_int::from(nice),
-            )
+        let set = |id: u32| -> Result<(), std::io::Error> {
+            let rc = unsafe {
+                libc::setpriority(
+                    libc::PRIO_PROCESS,
+                    id as libc::id_t,
+                    libc::c_int::from(nice),
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
         };
-        if rc == 0 {
-            Ok(format!("set nice {nice} on {pid}"))
-        } else {
-            let err = std::io::Error::last_os_error();
-            Err(format!("could not renice PID {pid}: {err}"))
+        set(pid).map_err(|e| format!("could not renice PID {pid}: {e}"))?;
+        // Linux keeps niceness per thread: renice every thread, or a
+        // multi-threaded program keeps its workers at the old priority.
+        #[cfg(target_os = "linux")]
+        {
+            let mut failed = 0usize;
+            let mut threads = 1usize;
+            if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+                for tid in tasks
+                    .flatten()
+                    .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+                    .filter(|&tid| tid != pid)
+                {
+                    threads += 1;
+                    // A thread that exited meanwhile is not a failure.
+                    if let Err(e) = set(tid)
+                        && e.raw_os_error() != Some(libc::ESRCH)
+                    {
+                        failed += 1;
+                    }
+                }
+            }
+            if failed > 0 {
+                return Err(format!(
+                    "reniced PID {pid} but {failed} of {threads} threads refused"
+                ));
+            }
+            if threads > 1 {
+                return Ok(format!("set nice {nice} on {pid} ({threads} threads)"));
+            }
         }
+        Ok(format!("set nice {nice} on {pid}"))
     }
     #[cfg(windows)]
     {

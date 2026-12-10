@@ -438,9 +438,14 @@ fn run_json_snapshot(cli: &Cli) -> Result<()> {
 
     if !cli.watch {
         let doc = export::JsonSnapshot::from_snapshot(&collector.refresh(), &opts);
-        serde_json::to_writer_pretty(&mut out, &doc)?;
-        writeln!(out)?;
-        return Ok(());
+        let written = serde_json::to_writer_pretty(&mut out, &doc)
+            .map_err(std::io::Error::from)
+            .and_then(|_| writeln!(out));
+        return match written {
+            // A reader that stops early (`| head`) is a normal way to stop.
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            other => Ok(other?),
+        };
     }
 
     let interval = Duration::from_millis(cli.interval_ms).max(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);

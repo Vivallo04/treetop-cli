@@ -397,7 +397,7 @@ impl Server {
         ));
         let mut v = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
         v["next_step"] = json!(if plan.allowed && plan.token.is_some() {
-            "Show this plan to the user. If they agree, call execute_action with the same pid, signal, include_children and this token before it expires."
+            "Show this plan to the user. If they agree, call execute_action with the same pid, action (and nice), include_children and this token before it expires."
         } else {
             "Execution is not allowed (see policy_error). Tell the user; they can enable it under [agent] in their treetop config."
         });

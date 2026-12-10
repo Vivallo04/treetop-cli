@@ -74,6 +74,10 @@ pub fn parse_cgroup(text: &str) -> Option<ContainerInfo> {
                     .and_then(|l| hex_id(l))
                     .map(|id| ("kubernetes", id)),
                 ("lxc" | "lxc.payload", Some(n)) => Some(("lxc", n.to_string())),
+                // LXC 4+ / LXD: one segment, `lxc.payload.<name>`.
+                _ if seg.starts_with("lxc.payload.") => {
+                    Some(("lxc", seg["lxc.payload.".len()..].to_string()))
+                }
                 _ => seg
                     .strip_prefix("systemd-nspawn@")
                     .map(|n| ("nspawn", n.trim_end_matches(".service").to_string())),
@@ -142,6 +146,10 @@ mod tests {
         assert_eq!((d.runtime, d.label().as_str()), ("docker", &ID[..12]));
         let l = parse_cgroup("5:memory:/lxc/web01\n").unwrap();
         assert_eq!((l.runtime, l.id.as_str()), ("lxc", "web01"));
+        let lxd = parse_cgroup("0::/lxc.payload.web02/system.slice/nginx.service\n").unwrap();
+        assert_eq!((lxd.runtime, lxd.id.as_str()), ("lxc", "web02"));
+        // The LXC monitor runs on the host.
+        assert_eq!(parse_cgroup("0::/lxc.monitor.web02\n"), None);
         let n = parse_cgroup("0::/machine.slice/systemd-nspawn@arch.service/payload\n").unwrap();
         assert_eq!((n.runtime, n.id.as_str()), ("nspawn", "arch"));
     }

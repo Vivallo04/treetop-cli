@@ -418,8 +418,7 @@ impl App {
         }
     }
 
-    /// Treemap items for app view: one tile per app/agent group, keyed by
-    /// the group's largest process, labelled with the member count.
+    /// Recompute subtree totals for the current size metric.
     fn recompute_subtree_sizes(&mut self) {
         let metric = self.metric;
         self.subtree_sizes = self
@@ -457,7 +456,10 @@ impl App {
         }
     }
 
-    fn group_items(&self, filter_lower: &str) -> Vec<TreemapItem> {
+    /// Treemap items for the grouped views, with each group's key: one tile
+    /// per app/agent (or container) group, keyed by the group's largest
+    /// process and labelled with the member count.
+    fn group_items(&self, filter_lower: &str) -> Vec<(String, TreemapItem)> {
         use crate::system::grouping::{self, GroupBy};
         let by = if self.view == ViewMode::Containers {
             GroupBy::Container
@@ -490,15 +492,18 @@ impl App {
             }
         }
         groups
-            .into_values()
-            .map(|(label, value, count, top_pid, _)| TreemapItem {
-                pid: top_pid,
-                label: if count > 1 {
-                    format!("{label} ×{count}")
-                } else {
-                    label
-                },
-                value,
+            .into_iter()
+            .map(|(key, (label, value, count, top_pid, _))| {
+                let item = TreemapItem {
+                    pid: top_pid,
+                    label: if count > 1 {
+                        format!("{label} ×{count}")
+                    } else {
+                        label
+                    },
+                    value,
+                };
+                (key, item)
             })
             .collect()
     }
@@ -571,24 +576,30 @@ impl App {
         };
 
         if self.group_view && source_pids.is_none() {
-            items = self.group_items(&filter_lower);
-            if self.view == ViewMode::Containers {
+            let mut keyed = self.group_items(&filter_lower);
+            let host = if self.view == ViewMode::Containers {
+                keyed
+                    .iter()
+                    .position(|(key, _)| key == "host")
+                    .map(|i| keyed.remove(i).1)
+            } else {
+                None
+            };
+            items = keyed.into_iter().map(|(_, item)| item).collect();
+            if let Some(host) = host {
                 // The host usually dwarfs every container: cap its tile so
                 // the containers stay visible, keeping its real size in the
                 // label.
-                if let Some(i) = items.iter().position(|it| it.label.starts_with("host")) {
-                    let host = items.remove(i);
-                    let containers: u64 = items.iter().map(|it| it.value).sum();
-                    items.push(TreemapItem {
-                        pid: 0,
-                        label: format!("host: {} (not to scale)", self.metric.format(host.value)),
-                        value: if containers > 0 {
-                            host.value.min(containers)
-                        } else {
-                            host.value
-                        },
-                    });
-                }
+                let containers: u64 = items.iter().map(|it| it.value).sum();
+                items.push(TreemapItem {
+                    pid: 0,
+                    label: format!("host: {} (not to scale)", self.metric.format(host.value)),
+                    value: if containers > 0 {
+                        host.value.min(containers)
+                    } else {
+                        host.value
+                    },
+                });
             }
         }
 
@@ -1282,6 +1293,24 @@ mod tests {
         assert_eq!(labels.len(), 2, "{labels:?}");
         assert!(labels.iter().any(|l| l.starts_with("host")), "{labels:?}");
         assert!(labels.iter().any(|l| l.contains("web")), "{labels:?}");
+
+        // A container whose name starts with "host" is still a container.
+        let mut tricky = make_test_process(3, "agent", 3_000, 0.0);
+        tricky.extras.container = Some(crate::system::containers::ContainerInfo {
+            runtime: "docker",
+            id: "fedcba9876543210".into(),
+            name: Some("host-agent".into()),
+        });
+        app.snapshot.process_tree.processes.insert(3, tricky);
+        app.needs_relayout = true;
+        app.compute_layout(100, 50);
+        let labels: Vec<&str> = app.layout_rects.iter().map(|r| r.label.as_str()).collect();
+        assert!(labels.contains(&"host-agent (docker)"), "{labels:?}");
+        assert_eq!(
+            labels.iter().filter(|l| l.starts_with("host:")).count(),
+            1,
+            "{labels:?}"
+        );
     }
 
     #[test]

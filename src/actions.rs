@@ -491,6 +491,11 @@ pub fn execute(
     // Re-plan against the live system: targets must be exactly what was
     // confirmed, including each process's start time (no PID reuse).
     let fresh = plan(guard, sys, root_pid, action, include_children, secret)?;
+    // Every refusal the plan reports (e.g. a renice that would raise
+    // priority) must also stop execution, token or not.
+    if let Some(err) = &fresh.policy_error {
+        return Err(ActionError::Policy(err.clone()));
+    }
     if guard.policy.require_confirmation {
         let token = token.ok_or_else(|| {
             ActionError::Token("a confirmation token from a dry run is required".into())
@@ -942,6 +947,39 @@ mod tests {
         )
         .unwrap();
         assert_ne!(a.token, b.token);
+    }
+
+    #[test]
+    fn execute_refuses_a_priority_raise_even_with_its_token() {
+        const GHOST: u32 = 3_999_998;
+        let t = build_process_tree_from_flat(vec![p(1, 0, "init", 1), p(GHOST, 1, "w", 10)]);
+        let sys = System::new();
+        let mut pol = allow_all();
+        pol.allowed_signals.push("renice".into());
+        let g = guard(&t, &pol);
+        let action = ActionKind::Renice(-5);
+        let plan = plan(&g, &sys, GHOST, action, false, b"k").unwrap();
+        assert!(!plan.allowed);
+        let dir = std::env::temp_dir().join(format!("tt-raise-{}", std::process::id()));
+        let audit = AuditLog {
+            path: dir.join("audit.jsonl"),
+        };
+        let r = execute(
+            &g,
+            &sys,
+            GHOST,
+            action,
+            false,
+            plan.token.as_deref(),
+            b"k",
+            &audit,
+            Actor::Cli,
+        );
+        assert!(
+            matches!(&r, Err(ActionError::Policy(m)) if m.contains("allow_priority_raise")),
+            "{r:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

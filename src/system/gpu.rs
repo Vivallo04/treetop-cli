@@ -5,13 +5,20 @@
 //! macOS has no public per-process GPU memory API; Apple Silicon's unified
 //! memory is already part of resident memory there.
 
-/// Parse one `/proc/<pid>/fdinfo/<fd>` file. Returns (drm client id,
+/// A DRM client: client ids are only unique per device, so the device
+/// (`drm-pdev`, else the driver name) is part of its identity.
+#[allow(dead_code)] // only the Linux backend reads procfs
+pub type DrmClientKey = (String, u64);
+
+/// Parse one `/proc/<pid>/fdinfo/<fd>` file. Returns (client key,
 /// dedicated GPU memory in bytes) for DRM file descriptors. Only device-
 /// local memory is counted (VRAM / "local" regions); system-memory regions
 /// are already part of the process's resident memory.
 #[allow(dead_code)] // only the Linux backend reads procfs
-pub fn parse_drm_fdinfo(text: &str) -> Option<(u64, u64)> {
+pub fn parse_drm_fdinfo(text: &str) -> Option<(DrmClientKey, u64)> {
     let mut client = None;
+    let mut pdev = None;
+    let mut driver = None;
     let mut legacy_vram = None;
     let mut resident = 0u64;
     let mut saw_resident = false;
@@ -22,6 +29,10 @@ pub fn parse_drm_fdinfo(text: &str) -> Option<(u64, u64)> {
         let value = value.trim();
         if key == "drm-client-id" {
             client = value.parse::<u64>().ok();
+        } else if key == "drm-pdev" {
+            pdev = Some(value.to_string());
+        } else if key == "drm-driver" {
+            driver = Some(value.to_string());
         } else if key == "drm-memory-vram" {
             legacy_vram = parse_size(value);
         } else if let Some(region) = key.strip_prefix("drm-resident-")
@@ -36,7 +47,8 @@ pub fn parse_drm_fdinfo(text: &str) -> Option<(u64, u64)> {
     } else {
         legacy_vram.unwrap_or(0)
     };
-    client.map(|c| (c, bytes))
+    let device = pdev.or(driver).unwrap_or_default();
+    client.map(|c| ((device, c), bytes))
 }
 
 /// "1024 KiB", "3 MiB", "512" (bytes).
@@ -61,15 +73,28 @@ mod tests {
     #[test]
     fn amdgpu_legacy_keys() {
         let t = "pos:\t0\nflags:\t02100002\ndrm-driver:\tamdgpu\ndrm-client-id:\t42\ndrm-memory-vram:\t2097152 KiB\ndrm-memory-gtt:\t4096 KiB\n";
-        assert_eq!(parse_drm_fdinfo(t), Some((42, 2 * 1024 * 1024 * 1024)));
+        assert_eq!(
+            parse_drm_fdinfo(t).map(|((_, id), b)| (id, b)),
+            Some((42, 2 * 1024 * 1024 * 1024))
+        );
     }
 
     #[test]
     fn region_keys_count_local_memory_only() {
         let t = "drm-driver:\txe\ndrm-client-id:\t7\ndrm-resident-system:\t900 MiB\ndrm-resident-vram0:\t300 MiB\ndrm-resident-vram1:\t100 MiB\ndrm-total-vram0:\t999 MiB\n";
-        assert_eq!(parse_drm_fdinfo(t), Some((7, 400 * 1024 * 1024)));
+        assert_eq!(
+            parse_drm_fdinfo(t).map(|((_, id), b)| (id, b)),
+            Some((7, 400 * 1024 * 1024))
+        );
         let i915 = "drm-driver:\ti915\ndrm-client-id:\t3\ndrm-resident-local0:\t64 MiB\n";
-        assert_eq!(parse_drm_fdinfo(i915), Some((3, 64 * 1024 * 1024)));
+        assert_eq!(
+            parse_drm_fdinfo(i915),
+            Some((("i915".to_string(), 3), 64 * 1024 * 1024))
+        );
+        // Same client id on another device is a different client.
+        let amd = "drm-driver:\tamdgpu\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t3\ndrm-memory-vram:\t1 GiB\n";
+        let (key, _) = parse_drm_fdinfo(amd).unwrap();
+        assert_eq!(key, ("0000:03:00.0".to_string(), 3));
     }
 
     #[test]
@@ -78,6 +103,9 @@ mod tests {
             parse_drm_fdinfo("pos:\t0\nflags:\t0100002\nmnt_id:\t25\n"),
             None
         );
-        assert_eq!(parse_drm_fdinfo("drm-client-id:\t9\n"), Some((9, 0)));
+        assert_eq!(
+            parse_drm_fdinfo("drm-client-id:\t9\n"),
+            Some(((String::new(), 9), 0))
+        );
     }
 }
