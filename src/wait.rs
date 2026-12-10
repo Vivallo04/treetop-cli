@@ -8,6 +8,8 @@
 //!   gone:PID                                   the process has exited
 //!   running:NAME                               a process name contains NAME
 //!   pid-mem:PID<500MB  pid-cpu:PID<5%          one process (gone = false)
+//!   approved:ID                                a human approved request ID
+//!                                              in the TUI (denied = exit 1)
 
 use serde::Serialize;
 
@@ -41,6 +43,7 @@ enum Kind {
     Running(String),
     PidMem(u32),
     PidCpu(u32),
+    Approved(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -114,6 +117,13 @@ impl Condition {
         if let Some(pid) = t.strip_prefix("gone:") {
             return mk(Kind::Gone(parse_pid(pid)?), Cmp::Ge, 0.0);
         }
+        if let Some(id) = t.strip_prefix("approved:") {
+            let id = id.trim();
+            if id.is_empty() {
+                return Err("approved: needs an approval id".into());
+            }
+            return mk(Kind::Approved(id.to_string()), Cmp::Ge, 0.0);
+        }
         if let Some(name) = t.strip_prefix("running:") {
             if name.trim().is_empty() {
                 return Err("running: needs a name".into());
@@ -136,6 +146,36 @@ impl Condition {
             other => return Err(format!("unknown metric `{other}` in `{t}`")),
         };
         mk(kind, cmp, parse_pct(rhs)?)
+    }
+
+    /// The approval id this condition waits on, if it is `approved:ID`.
+    pub fn approval_id(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::Approved(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Evaluate against a snapshot; `decision` answers `approved:` ids
+    /// (Some(true) approved, Some(false) denied, None undecided).
+    pub fn evaluate_with(
+        &self,
+        s: &SystemSnapshot,
+        decision: impl Fn(&str) -> Option<bool>,
+    ) -> ConditionStatus {
+        if let Kind::Approved(id) = &self.kind {
+            let (met, current) = match decision(id) {
+                Some(true) => (true, format!("{id} approved")),
+                Some(false) => (false, format!("{id} denied")),
+                None => (false, format!("{id} awaiting approval")),
+            };
+            return ConditionStatus {
+                condition: self.text.clone(),
+                met,
+                current,
+            };
+        }
+        self.evaluate(s)
     }
 
     pub fn evaluate(&self, s: &SystemSnapshot) -> ConditionStatus {
@@ -193,6 +233,7 @@ impl Condition {
                 }
                 None => (false, format!("{pid} has exited")),
             },
+            Kind::Approved(id) => (false, format!("{id} needs the audit log")),
         };
         ConditionStatus {
             condition: self.text.clone(),

@@ -9,8 +9,10 @@ pub struct Platform;
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::CloseHandle,
+    System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
     System::Threading::{
-        GetPriorityClass, GetProcessIoCounters, IO_COUNTERS, OpenProcess, PROCESS_QUERY_INFORMATION,
+        GetPriorityClass, GetProcessIoCounters, IO_COUNTERS, OpenProcess,
+        PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     },
 };
 
@@ -60,6 +62,27 @@ impl PlatformExtensions for Platform {
 
     #[cfg(not(target_os = "windows"))]
     fn process_io(_pid: u32) -> Option<IoStats> {
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    fn process_peak_memory(pid: u32) -> Option<u64> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut counters = std::mem::zeroed::<PROCESS_MEMORY_COUNTERS>();
+            let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            counters.cb = size;
+            let ok = GetProcessMemoryInfo(handle, &mut counters, size);
+            CloseHandle(handle);
+            (ok != 0).then_some(counters.PeakWorkingSetSize as u64)
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn process_peak_memory(_pid: u32) -> Option<u64> {
         None
     }
 

@@ -888,6 +888,13 @@ Goal: see what actually dominates developer machines today.
 - [x] Treemap size metric switch (`m`): memory, CPU, disk I/O rate, GPU memory; `--sort io|gpu`
 - [x] Safe `renice` / priority action through the plan/token/policy/audit pipeline (carried over from v0.4)
 
+### v0.6 — "Humans in the loop"
+Goal: the person at the keyboard decides, and agents' cost is visible.
+- [x] Approve / deny agent actions in the TUI (`approval = "tui"`): ⚠ pill, `a` overlay with `y`/`n`, decisions in the audit log; `awaiting_approval` (CLI exit 3), `wait --until approved:ID`, MCP `await_approval`. No CLI approve, by design
+- [x] Per-process lifetime CPU time and peak memory on Linux/macOS/Windows; `treetop agents` and MCP `agent_usage`; `agent_cpu_hog` finding; agents in the activity overlay
+- [x] `n` renice key in the TUI (audited)
+- [x] v0.5 review debt: explicit synthetic tiles, broken-pipe-safe text output
+
 ### v1.0 — "Stable & everywhere"
 - [ ] Schema v1 and MCP tool names frozen; compatibility promise documented
 - [ ] Homebrew, AUR, Scoop / winget; `cargo-binstall` metadata

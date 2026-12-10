@@ -17,12 +17,13 @@ pub fn render(
     theme: &Theme,
     is_zoomed: bool,
     next_view: &str,
+    approvals: usize,
 ) {
     let bg_style = Style::default().bg(theme.statusbar_bg);
 
     // Status message takes priority
     if let Some((msg, _)) = status_message {
-        let color = if ["Sent", "Killed", "Size by"]
+        let color = if ["Sent", "Killed", "Size by", "Niced"]
             .iter()
             .any(|p| msg.starts_with(p))
         {
@@ -38,6 +39,10 @@ pub fn render(
         return;
     }
 
+    let approval_label = format!(
+        "\u{26a0} {approvals} approval{}",
+        if approvals == 1 { "" } else { "s" }
+    );
     let line = match input_mode {
         InputMode::Filter => {
             let mut spans = vec![
@@ -75,8 +80,12 @@ pub fn render(
         InputMode::Normal => {
             // (key, description, priority): lower priority numbers survive
             // longer when the terminal is too narrow for every hint.
-            let mut pills: Vec<(&str, &str, u8)> =
-                vec![("q", "Quit", 0), ("/", "Filter", 2), ("Enter", "Zoom", 4)];
+            let mut pills: Vec<(&str, &str, u8)> = Vec::new();
+            if approvals > 0 {
+                // Agents are waiting on you: this pill outlives every other.
+                pills.push(("a", &approval_label, 0));
+            }
+            pills.extend([("q", "Quit", 0), ("/", "Filter", 2), ("Enter", "Zoom", 4)]);
             if is_zoomed {
                 pills.push(("Esc", "Back", 1));
             }

@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -154,6 +154,11 @@ pub enum ActionError {
     Token(String),
     RateLimited(String),
     Protected(String),
+    /// `approval = "tui"`: a human has not decided yet. Carries the
+    /// approval id to wait on.
+    AwaitingApproval(String),
+    /// A human denied this plan in the TUI.
+    Denied(String),
 }
 
 impl std::fmt::Display for ActionError {
@@ -163,6 +168,12 @@ impl std::fmt::Display for ActionError {
             Self::Policy(m) | Self::Token(m) | Self::RateLimited(m) | Self::Protected(m) => {
                 f.write_str(m)
             }
+            Self::AwaitingApproval(id) => write!(
+                f,
+                "waiting for approval {id} in the treetop TUI (press `a`, then `y`); \
+                 retry with the same token once approved"
+            ),
+            Self::Denied(id) => write!(f, "approval {id} was denied in the treetop TUI"),
         }
     }
 }
@@ -386,7 +397,15 @@ pub fn plan(
             )
         })
         .collect();
-    let expires_at_unix = now_unix() + guard.policy.token_ttl_secs;
+    let ttl = if guard.policy.needs_approval() {
+        guard
+            .policy
+            .token_ttl_secs
+            .max(guard.policy.approval_ttl_secs)
+    } else {
+        guard.policy.token_ttl_secs
+    };
+    let expires_at_unix = now_unix() + ttl;
     let token = (!targets.is_empty()).then(|| {
         make_token(
             secret,
@@ -456,6 +475,58 @@ fn make_token(
     format!("tt-{expires}-{:016x}", h.finish())
 }
 
+/// The approval id of a token: its hash part, stable for one plan.
+pub fn approval_id(token: &str) -> Option<String> {
+    token_expiry(token)?;
+    token.rsplit_once('-').map(|(_, h)| h.to_string())
+}
+
+/// A human's decision on an approval id, from the audit log: Some(true)
+/// approved, Some(false) denied, None undecided. The latest decision wins.
+pub fn decision(entries: &[AuditEntry], id: &str) -> Option<bool> {
+    entries
+        .iter()
+        .rev()
+        .filter(|e| e.approval_id.as_deref() == Some(id))
+        .find_map(|e| match e.event.as_str() {
+            "approved" => Some(true),
+            "denied" => Some(false),
+            _ => None,
+        })
+}
+
+/// True once an approved request has been executed: an approval is good
+/// for one execution.
+pub fn approval_used(entries: &[AuditEntry], id: &str) -> bool {
+    entries
+        .iter()
+        .any(|e| e.event == "executed" && e.approval_id.as_deref() == Some(id))
+}
+
+/// Agent requests waiting for a human: awaiting, undecided, not expired and
+/// not executed since.
+pub fn pending_approvals(entries: &[AuditEntry]) -> Vec<&AuditEntry> {
+    let now = now_unix();
+    // One pass for decisions and executions, so this stays linear.
+    let settled: HashSet<&str> = entries
+        .iter()
+        .filter(|e| matches!(e.event.as_str(), "approved" | "denied" | "executed"))
+        .filter_map(|e| e.approval_id.as_deref())
+        .collect();
+    let mut seen = HashSet::new();
+    entries
+        .iter()
+        .rev()
+        .filter(|e| {
+            e.event == "awaiting_approval"
+                && e.expires_at_unix.is_some_and(|x| x >= now)
+                && e.approval_id
+                    .as_deref()
+                    .is_some_and(|id| !settled.contains(id) && seen.insert(id))
+        })
+        .collect()
+}
+
 /// Parse `tt-<expires>-<hash>`, returning the expiry.
 fn token_expiry(token: &str) -> Option<u64> {
     let rest = token.strip_prefix("tt-")?;
@@ -496,7 +567,8 @@ pub fn execute(
     if let Some(err) = &fresh.policy_error {
         return Err(ActionError::Policy(err.clone()));
     }
-    if guard.policy.require_confirmation {
+    let needs_approval = guard.policy.needs_approval() && actor != Actor::Tui;
+    if guard.policy.require_confirmation || needs_approval {
         let token = token.ok_or_else(|| {
             ActionError::Token("a confirmation token from a dry run is required".into())
         })?;
@@ -527,6 +599,30 @@ pub fn execute(
         return Err(ActionError::Protected(
             "nothing to do: every process in scope is protected".into(),
         ));
+    }
+    if needs_approval {
+        let id = token.and_then(approval_id).expect("token checked above");
+        let entries = audit.tail(2000);
+        match decision(&entries, &id) {
+            Some(true) if approval_used(&entries, &id) => {
+                return Err(ActionError::Token(
+                    "this approval was already used; plan again and ask the user again".into(),
+                ));
+            }
+            Some(true) => {}
+            Some(false) => return Err(ActionError::Denied(id)),
+            None => {
+                if !entries.iter().any(|e| {
+                    e.event == "awaiting_approval" && e.approval_id.as_deref() == Some(&id)
+                }) {
+                    let mut request = AuditEntry::awaiting(actor, &fresh, &id);
+                    // The request lives as long as the token, not the re-plan.
+                    request.expires_at_unix = token.and_then(token_expiry);
+                    audit.append(&request);
+                }
+                return Err(ActionError::AwaitingApproval(id));
+            }
+        }
     }
 
     let mut outcomes = Vec::new();
@@ -568,7 +664,11 @@ pub fn execute(
         outcomes,
         memory_freed_bytes: freed,
     };
-    audit.append(&AuditEntry::executed(actor, &fresh, &result));
+    let mut done = AuditEntry::executed(actor, &fresh, &result);
+    if needs_approval {
+        done.approval_id = token.and_then(approval_id);
+    }
+    audit.append(&done);
     Ok(result)
 }
 
@@ -590,6 +690,12 @@ pub struct AuditEntry {
     pub memory_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix: Option<u64>,
+    /// For approval events: the id agents wait on (the token's hash part).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    /// Advice shown with the request, e.g. the container a target runs in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl AuditEntry {
@@ -606,6 +712,34 @@ impl AuditEntry {
             failed: 0,
             memory_bytes: plan.memory_freed_bytes,
             expires_at_unix: Some(plan.expires_at_unix),
+            approval_id: None,
+            notes: Vec::new(),
+        }
+    }
+
+    /// An agent asked to execute a plan; a human must approve it.
+    fn awaiting(actor: Actor, plan: &ActionPlan, id: &str) -> Self {
+        let root_name = plan
+            .targets
+            .iter()
+            .find(|t| t.pid == plan.root_pid)
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+        Self {
+            event: "awaiting_approval".into(),
+            approval_id: Some(id.into()),
+            notes: plan.notes.clone(),
+            ..Self::planned(actor, plan, &root_name)
+        }
+    }
+
+    /// A human's decision on an awaiting request (from the TUI).
+    pub fn decided(request: &AuditEntry, approved: bool) -> Self {
+        Self {
+            ts_unix: now_unix(),
+            actor: Actor::Tui,
+            event: if approved { "approved" } else { "denied" }.into(),
+            ..request.clone()
         }
     }
 
@@ -628,11 +762,13 @@ impl AuditEntry {
             failed: result.failed,
             memory_bytes: result.memory_freed_bytes,
             expires_at_unix: None,
+            approval_id: None,
+            notes: Vec::new(),
         }
     }
 
     /// A direct (non-agent) action from the TUI.
-    pub fn tui_kill(action: ActionKind, pid: u32, name: &str, mem: u64, ok: bool) -> Self {
+    pub fn tui_action(action: ActionKind, pid: u32, name: &str, mem: u64, ok: bool) -> Self {
         Self {
             ts_unix: now_unix(),
             actor: Actor::Tui,
@@ -645,6 +781,8 @@ impl AuditEntry {
             failed: (!ok) as usize,
             memory_bytes: if ok { mem } else { 0 },
             expires_at_unix: None,
+            approval_id: None,
+            notes: Vec::new(),
         }
     }
 }
@@ -677,18 +815,34 @@ impl AuditLog {
         }
     }
 
-    /// Most recent entries, newest last.
+    /// Most recent entries, newest last. Reads only the end of the file, so
+    /// the cost does not grow with the log.
     pub fn tail(&self, limit: usize) -> Vec<AuditEntry> {
-        let Ok(f) = std::fs::File::open(&self.path) else {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut f) = std::fs::File::open(&self.path) else {
             return Vec::new();
         };
-        let all: Vec<AuditEntry> = std::io::BufReader::new(f)
-            .lines()
-            .map_while(Result::ok)
-            .filter_map(|l| serde_json::from_str(&l).ok())
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        // Entries are a few hundred bytes; allow 4 KiB each.
+        let want = (limit as u64).saturating_mul(4096).max(64 * 1024);
+        let start = len.saturating_sub(want);
+        let mut buf = Vec::new();
+        if f.seek(SeekFrom::Start(start)).is_err() || f.read_to_end(&mut buf).is_err() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines: Vec<&str> = text.lines().collect();
+        if start > 0 && !lines.is_empty() {
+            lines.remove(0); // a partial line
+        }
+        let mut out: Vec<AuditEntry> = lines
+            .iter()
+            .rev()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .take(limit)
             .collect();
-        let skip = all.len().saturating_sub(limit);
-        all.into_iter().skip(skip).collect()
+        out.reverse();
+        out
     }
 
     /// Agent (non-TUI) actions executed at or after `since`.
@@ -772,17 +926,21 @@ fn load_or_create_secret_at(path: &std::path::Path) -> Option<Vec<u8>> {
 /// Recent dry runs whose tokens have not expired (shown in the TUI).
 pub fn pending_plans(entries: &[AuditEntry]) -> Vec<&AuditEntry> {
     let now = now_unix();
-    let executed: HashMap<u32, u64> = entries
+    // Executed, or handed to the human for approval (listed separately).
+    let mut moved_on: HashMap<u32, u64> = HashMap::new();
+    for e in entries
         .iter()
-        .filter(|e| e.event == "executed")
-        .map(|e| (e.root_pid, e.ts_unix))
-        .collect();
+        .filter(|e| e.event == "executed" || e.event == "awaiting_approval")
+    {
+        let ts = moved_on.entry(e.root_pid).or_insert(0);
+        *ts = (*ts).max(e.ts_unix);
+    }
     entries
         .iter()
         .filter(|e| {
             e.event == "planned"
                 && e.expires_at_unix.is_some_and(|x| x >= now)
-                && executed.get(&e.root_pid).is_none_or(|ts| *ts < e.ts_unix)
+                && moved_on.get(&e.root_pid).is_none_or(|ts| *ts < e.ts_unix)
         })
         .collect()
 }
@@ -979,6 +1137,124 @@ mod tests {
             matches!(&r, Err(ActionError::Policy(m)) if m.contains("allow_priority_raise")),
             "{r:?}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tui_approval_gates_agent_execution() {
+        const GHOST: u32 = 3_999_997;
+        const OTHER: u32 = 3_999_996;
+        let t = build_process_tree_from_flat(vec![
+            p(1, 0, "init", 1),
+            p(GHOST, 1, "w", 10),
+            p(OTHER, 1, "x", 10),
+        ]);
+        let sys = System::new();
+        let mut pol = allow_all();
+        pol.approval = "tui".into();
+        let g = guard(&t, &pol);
+        let dir = std::env::temp_dir().join(format!("tt-approval-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let audit = AuditLog {
+            path: dir.join("audit.jsonl"),
+        };
+        let run = |pid: u32, token: &str, actor: Actor| {
+            execute(
+                &g,
+                &sys,
+                pid,
+                ActionKind::Terminate,
+                false,
+                Some(token),
+                b"k",
+                &audit,
+                actor,
+            )
+        };
+
+        let plan_a = plan(&g, &sys, GHOST, ActionKind::Terminate, false, b"k").unwrap();
+        assert!(
+            plan_a.expires_at_unix >= now_unix() + pol.approval_ttl_secs - 1,
+            "approval mode uses the longer ttl"
+        );
+        let tok_a = plan_a.token.unwrap();
+        let id = match run(GHOST, &tok_a, Actor::Mcp) {
+            Err(ActionError::AwaitingApproval(id)) => id,
+            other => panic!("expected awaiting, got {other:?}"),
+        };
+        assert_eq!(approval_id(&tok_a).as_deref(), Some(id.as_str()));
+        // Retrying while undecided does not log a second request.
+        assert!(matches!(
+            run(GHOST, &tok_a, Actor::Mcp),
+            Err(ActionError::AwaitingApproval(_))
+        ));
+        let entries = audit.tail(100);
+        assert_eq!(pending_approvals(&entries).len(), 1);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.event == "awaiting_approval")
+                .count(),
+            1
+        );
+
+        // Approving plan A does not unlock plan B.
+        let tok_b = plan(&g, &sys, OTHER, ActionKind::Terminate, false, b"k")
+            .unwrap()
+            .token
+            .unwrap();
+        let request = pending_approvals(&entries)[0].clone();
+        audit.append(&AuditEntry::decided(&request, true));
+        assert!(pending_approvals(&audit.tail(100)).is_empty());
+        assert!(
+            run(GHOST, &tok_a, Actor::Mcp).is_ok(),
+            "approved plan executes"
+        );
+        // ... once: the same approval does not run it again.
+        assert!(matches!(
+            run(GHOST, &tok_a, Actor::Mcp),
+            Err(ActionError::Token(m)) if m.contains("already used")
+        ));
+        // The request expires with its token, not with the re-plan.
+        let req = audit
+            .tail(100)
+            .into_iter()
+            .find(|e| e.event == "awaiting_approval")
+            .unwrap();
+        assert_eq!(req.expires_at_unix, token_expiry(&tok_a));
+        assert!(matches!(
+            run(OTHER, &tok_b, Actor::Mcp),
+            Err(ActionError::AwaitingApproval(_))
+        ));
+
+        // Denied stays denied.
+        let req_b = pending_approvals(&audit.tail(100))[0].clone();
+        assert_eq!(req_b.root_pid, OTHER);
+        audit.append(&AuditEntry::decided(&req_b, false));
+        assert!(matches!(
+            run(OTHER, &tok_b, Actor::Mcp),
+            Err(ActionError::Denied(_))
+        ));
+
+        // Token mode (the default) never waits.
+        pol.approval = "token".into();
+        let g2 = guard(&t, &pol);
+        let tok_d = plan(&g2, &sys, OTHER, ActionKind::Terminate, false, b"k")
+            .unwrap()
+            .token
+            .unwrap();
+        let r = execute(
+            &g2,
+            &sys,
+            OTHER,
+            ActionKind::Terminate,
+            false,
+            Some(&tok_d),
+            b"k",
+            &audit,
+            Actor::Mcp,
+        );
+        assert!(r.is_ok(), "token mode never waits: {r:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1199,6 +1475,34 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(pending_plans(&entries).len(), 1);
         assert_eq!(audit.executed_since(0), 0);
+        // Once handed to the human it is listed under approvals instead.
+        let mut waiting = AuditEntry::awaiting(Actor::Mcp, &plan, "abc");
+        waiting.ts_unix += 1;
+        audit.append(&waiting);
+        assert!(pending_plans(&audit.tail(10)).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tail_reads_the_end_of_a_long_log() {
+        let dir = std::env::temp_dir().join(format!("tt-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let audit = AuditLog {
+            path: dir.join("audit.jsonl"),
+        };
+        for pid in 0..3000u32 {
+            audit.append(&AuditEntry::tui_action(
+                ActionKind::Terminate,
+                pid,
+                "w",
+                0,
+                true,
+            ));
+        }
+        let last = audit.tail(5);
+        let pids: Vec<u32> = last.iter().map(|e| e.root_pid).collect();
+        assert_eq!(pids, vec![2995, 2996, 2997, 2998, 2999]);
+        assert_eq!(audit.tail(10_000).len(), 3000);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

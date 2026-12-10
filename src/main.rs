@@ -226,6 +226,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Resource use of each coding agent and everything it spawned:
+    /// processes, memory now and at peak, CPU time, ports.
+    Agents {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the audit log of planned and executed actions.
     Actions {
         /// Number of most recent entries.
@@ -307,8 +314,15 @@ async fn main() -> Result<()> {
             timeout_ms,
             interval_ms,
             json,
-        }) => Some(agent_cli::wait(until, *timeout_ms, *interval_ms, *json)?),
+        }) => Some(agent_cli::wait(
+            &config,
+            until,
+            *timeout_ms,
+            *interval_ms,
+            *json,
+        )?),
         Some(Command::Ports { port, json }) => Some(agent_cli::ports(*port, *json)?),
+        Some(Command::Agents { json }) => Some(agent_cli::agents(*json)?),
         Some(Command::Actions { limit, json }) => {
             Some(agent_cli::list_actions(&config, *limit, *json)?)
         }

@@ -25,20 +25,28 @@ fn entry_line<'a>(e: &AuditEntry, theme: &Theme) -> Line<'a> {
     let action = e.action.policy_name();
     let (verb, color) = if e.event == "planned" {
         ("planned ", theme.text_secondary)
+    } else if e.event == "awaiting_approval" {
+        ("awaiting", theme.heat_colors[3])
+    } else if e.event == "approved" {
+        ("approved", theme.status_ok)
+    } else if e.event == "denied" {
+        ("denied  ", theme.status_err)
     } else if e.failed > 0 && e.succeeded == 0 {
         ("FAILED  ", theme.status_err)
     } else {
         ("executed", theme.status_ok)
     };
-    let extra = if e.event == "planned" {
-        format!("{} target(s), {}", e.targets, mb(e.memory_bytes))
-    } else {
-        format!(
-            "{}/{} ok, {} freed",
-            e.succeeded,
-            e.targets,
-            mb(e.memory_bytes)
-        )
+    // A renice frees nothing: show the new niceness instead.
+    let effect = match e.action {
+        crate::actions::ActionKind::Renice(n) => format!("nice {n}"),
+        _ => mb(e.memory_bytes),
+    };
+    let extra = match (e.event.as_str(), e.action) {
+        ("executed", crate::actions::ActionKind::Renice(_)) => {
+            format!("{}/{} ok, {effect}", e.succeeded, e.targets)
+        }
+        ("executed", _) => format!("{}/{} ok, {effect} freed", e.succeeded, e.targets),
+        _ => format!("{} target(s), {effect}", e.targets),
     };
     Line::from(vec![
         Span::styled(
@@ -83,7 +91,12 @@ pub fn render(frame: &mut Frame, area: Rect, view: &ActivityView, theme: &Theme)
 fn build_lines<'a>(view: &ActivityView, theme: &Theme, recent: usize) -> Vec<Line<'a>> {
     let mut lines: Vec<Line> = Vec::new();
 
-    let (policy, color) = if view.agent_actions_enabled {
+    let (policy, color) = if view.agent_actions_enabled && view.tui_approval {
+        (
+            "agent actions ENABLED (plan -> approve here)",
+            theme.status_ok,
+        )
+    } else if view.agent_actions_enabled {
         ("agent actions ENABLED (plan -> confirm)", theme.status_ok)
     } else {
         (
@@ -96,6 +109,68 @@ fn build_lines<'a>(view: &ActivityView, theme: &Theme, recent: usize) -> Vec<Lin
         Span::styled(policy, Style::default().fg(color)),
     ]));
     lines.push(Line::from(""));
+
+    if !view.approvals.is_empty() {
+        lines.push(heading(
+            &format!("Awaiting your approval ({})", view.approvals.len()),
+            theme,
+        ));
+        // Show five requests, scrolled so the selected one is always visible.
+        let first = view.selected.saturating_sub(4);
+        if first > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("   … {first} newer above"),
+                Style::default().fg(theme.text_secondary),
+            )));
+        }
+        for (i, e) in view.approvals.iter().enumerate().skip(first).take(5) {
+            let selected = i == view.selected;
+            let mut line = entry_line(e, theme);
+            line.spans.insert(
+                0,
+                Span::styled(
+                    if selected { " ▶" } else { "  " },
+                    Style::default()
+                        .fg(theme.heat_colors[3])
+                        .add_modifier(Modifier::BOLD),
+                ),
+            );
+            if selected {
+                line = line.style(Style::default().add_modifier(Modifier::REVERSED));
+            }
+            lines.push(line);
+            if let Some(exp) = e.expires_at_unix {
+                let left = exp.saturating_sub(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs()),
+                );
+                let mut detail = format!("      expires in {}m{:02}s", left / 60, left % 60);
+                if let Some(note) = e.notes.first() {
+                    detail.push_str(" · ");
+                    detail.push_str(note);
+                }
+                lines.push(Line::from(Span::styled(
+                    detail,
+                    Style::default().fg(theme.text_secondary),
+                )));
+            }
+        }
+        let below = view.approvals.len().saturating_sub(first + 5);
+        if below > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("   … {below} more below"),
+                Style::default().fg(theme.text_secondary),
+            )));
+        }
+        lines.push(Line::from(Span::styled(
+            "   y approve · n deny · ↑↓ select",
+            Style::default()
+                .fg(theme.heat_colors[3])
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
 
     lines.push(heading("Health", theme));
     if view.findings.is_empty() {
@@ -119,6 +194,32 @@ fn build_lines<'a>(view: &ActivityView, theme: &Theme, recent: usize) -> Vec<Lin
         ]));
     }
     lines.push(Line::from(""));
+
+    if !view.agents.is_empty() {
+        lines.push(heading(
+            &format!("Coding agents ({})", view.agents.len()),
+            theme,
+        ));
+        for a in view.agents.iter().take(4) {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("   {:<18}", format!("{} [{}]", a.agent, a.root_pid)),
+                    Style::default().fg(theme.text_primary),
+                ),
+                Span::styled(
+                    format!(
+                        " {:>3} procs  {:>9}  cpu {:>7}  {:>4.0}%",
+                        a.process_count,
+                        mb(a.memory_bytes),
+                        crate::format::format_cpu_time(a.cpu_time_ms),
+                        a.cpu_percent
+                    ),
+                    Style::default().fg(theme.text_secondary),
+                ),
+            ]));
+        }
+        lines.push(Line::from(""));
+    }
 
     lines.push(heading("Awaiting confirmation", theme));
     if view.pending.is_empty() {

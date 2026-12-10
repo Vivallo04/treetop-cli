@@ -113,6 +113,7 @@ fn layout_row(
             results.push(TreemapRect {
                 rect: LayoutRect::new(remaining.x, y, strip_width, item_height),
                 pid: item.pid,
+                synthetic: item.synthetic,
                 label: item.label.clone(),
                 value: item.value,
             });
@@ -133,6 +134,7 @@ fn layout_row(
             results.push(TreemapRect {
                 rect: LayoutRect::new(x, remaining.y, item_width, strip_height),
                 pid: item.pid,
+                synthetic: item.synthetic,
                 label: item.label.clone(),
                 value: item.value,
             });
@@ -165,6 +167,7 @@ mod tests {
     fn single_item() {
         let items = vec![TreemapItem {
             pid: 1,
+            synthetic: false,
             label: "A".into(),
             value: 100,
         }];
@@ -180,11 +183,13 @@ mod tests {
         let items = vec![
             TreemapItem {
                 pid: 1,
+                synthetic: false,
                 label: "A".into(),
                 value: 50,
             },
             TreemapItem {
                 pid: 2,
+                synthetic: false,
                 label: "B".into(),
                 value: 50,
             },
@@ -205,6 +210,7 @@ mod tests {
         let items: Vec<TreemapItem> = (0..20)
             .map(|i| TreemapItem {
                 pid: i,
+                synthetic: false,
                 label: format!("p{i}"),
                 value: (i as u64 + 1) * 100,
             })
@@ -224,6 +230,7 @@ mod tests {
         let items: Vec<TreemapItem> = (0..30)
             .map(|i| TreemapItem {
                 pid: i,
+                synthetic: false,
                 label: format!("p{i}"),
                 value: (i as u64 + 1) * 50,
             })

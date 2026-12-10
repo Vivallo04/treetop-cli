@@ -8,6 +8,7 @@ fn make_items(values: &[u64]) -> Vec<TreemapItem> {
         .enumerate()
         .map(|(i, &v)| TreemapItem {
             pid: i as u32,
+            synthetic: false,
             value: v,
             label: format!("p{}", i),
         })

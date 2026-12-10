@@ -13,6 +13,8 @@ pub enum Action {
     Navigate(Direction),
     Kill(u32),
     ForceKill(u32),
+    /// Lower a process's priority by 5 (nice +5).
+    Renice(u32),
     EnterFilterMode,
     ExitFilterMode,
     ClearFilter,
@@ -28,6 +30,9 @@ pub enum Action {
     ToggleGroupView,
     ToggleActivity,
     CycleMetric,
+    /// Activity overlay: approve / deny the selected agent request.
+    ApproveSelected,
+    DenySelected,
     SelectAt(u16, u16),
     None,
 }

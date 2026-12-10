@@ -31,6 +31,7 @@ pub struct ResolvedKeybinds {
     pub filter: KeyCode,
     pub kill: KeyCode,
     pub force_kill: KeyCode,
+    pub renice: KeyCode,
     pub cycle_color: KeyCode,
     pub cycle_theme: KeyCode,
     pub toggle_detail: KeyCode,
@@ -51,6 +52,7 @@ impl ResolvedKeybinds {
             filter: parse_key(&kb.filter).unwrap_or(KeyCode::Char('/')),
             kill: parse_key(&kb.kill).unwrap_or(KeyCode::Char('k')),
             force_kill: parse_key(&kb.force_kill).unwrap_or(KeyCode::Char('K')),
+            renice: parse_key(&kb.renice).unwrap_or(KeyCode::Char('n')),
             cycle_color: parse_key(&kb.cycle_color).unwrap_or(KeyCode::Char('c')),
             cycle_theme: parse_key(&kb.cycle_theme).unwrap_or(KeyCode::Char('t')),
             toggle_detail: parse_key(&kb.toggle_detail).unwrap_or(KeyCode::Char('d')),
@@ -72,6 +74,7 @@ impl ResolvedKeybinds {
             (key_label(self.filter), "Filter processes"),
             (key_label(self.kill), "Kill process (SIGTERM)"),
             (key_label(self.force_kill), "Force kill (SIGKILL)"),
+            (key_label(self.renice), "Lower priority (nice +5)"),
             (key_label(self.cycle_color), "Cycle color mode"),
             (key_label(self.cycle_theme), "Cycle theme"),
             (key_label(self.toggle_detail), "Toggle detail panel"),
@@ -267,17 +270,28 @@ pub struct App {
     /// Where kills are recorded; None disables auditing (tests).
     pub audit: Option<AuditLog>,
     pub agent_actions_enabled: bool,
+    pub tui_approval: bool,
     /// Agent activity overlay contents, refreshed while it is open.
     pub activity: Option<ActivityView>,
+    /// Agent requests waiting for approval in the TUI (status bar pill).
+    pub pending_approvals: usize,
 }
 
 /// What the agent activity overlay shows.
 pub struct ActivityView {
     pub agent_actions_enabled: bool,
+    /// `[agent] approval = "tui"`: agent executions wait for you here.
+    pub tui_approval: bool,
     pub audit_path: Option<String>,
     pub entries: Vec<AuditEntry>,
     pub pending: Vec<AuditEntry>,
     pub findings: Vec<crate::diagnose::Finding>,
+    /// Agent requests waiting for your decision (newest first).
+    pub approvals: Vec<AuditEntry>,
+    /// Selected row in `approvals`.
+    pub selected: usize,
+    /// Running coding agents, most memory first.
+    pub agents: Vec<crate::export::JsonAgentUsage>,
 }
 
 impl App {
@@ -304,6 +318,7 @@ impl App {
         let keybinds = ResolvedKeybinds::from_config(&config.keybinds);
         let audit = Some(AuditLog::from_policy(&config.agent));
         let agent_actions_enabled = config.agent.allow_actions;
+        let tui_approval = config.agent.needs_approval();
 
         App {
             running: true,
@@ -341,13 +356,44 @@ impl App {
             metric: SizeMetric::from_str_config(&config.general.size_metric),
             audit,
             agent_actions_enabled,
+            tui_approval,
             activity: None,
+            pending_approvals: 0,
         }
     }
 
     /// Rebuild the activity overlay from the audit log and current snapshot.
     pub fn rebuild_activity(&mut self) {
-        let entries = self.audit.as_ref().map(|a| a.tail(50)).unwrap_or_default();
+        let all = self
+            .audit
+            .as_ref()
+            .map(|a| a.tail(2000))
+            .unwrap_or_default();
+        let approvals: Vec<AuditEntry> = crate::actions::pending_approvals(&all)
+            .into_iter()
+            .cloned()
+            .collect();
+        self.pending_approvals = approvals.len();
+        // Keep the highlight on the same request when new ones arrive (the
+        // list is newest first), so `y` never lands on an unseen request.
+        let selected = match &self.activity {
+            Some(old) => {
+                let old_id = old
+                    .approvals
+                    .get(old.selected)
+                    .and_then(|e| e.approval_id.clone());
+                old_id
+                    .and_then(|id| {
+                        approvals
+                            .iter()
+                            .position(|e| e.approval_id.as_deref() == Some(id.as_str()))
+                    })
+                    .unwrap_or(old.selected)
+            }
+            None => 0,
+        }
+        .min(approvals.len().saturating_sub(1));
+        let entries: Vec<AuditEntry> = all[all.len().saturating_sub(50)..].to_vec();
         let pending = crate::actions::pending_plans(&entries)
             .into_iter()
             .cloned()
@@ -357,11 +403,78 @@ impl App {
             crate::diagnose::analyse(std::slice::from_ref(&self.snapshot), 0, std::process::id());
         self.activity = Some(ActivityView {
             agent_actions_enabled: self.agent_actions_enabled,
+            tui_approval: self.tui_approval,
             audit_path: self.audit.as_ref().map(|a| a.path.display().to_string()),
             entries: entries.into_iter().skip(skip).collect(),
             pending,
             findings: report.findings,
+            approvals,
+            selected,
+            agents: crate::export::agent_usage(&self.snapshot),
         });
+    }
+
+    /// Record your decision on the selected agent request.
+    fn decide_selected(&mut self, approved: bool) {
+        let Some(view) = &self.activity else { return };
+        let Some(request) = view.approvals.get(view.selected).cloned() else {
+            self.set_status("Nothing awaiting approval");
+            return;
+        };
+        if let Some(audit) = &self.audit {
+            audit.append(&AuditEntry::decided(&request, approved));
+        }
+        let what = format!(
+            "{} {} [{}]",
+            request.action.policy_name(),
+            request.root_name,
+            request.root_pid
+        );
+        let msg = if approved {
+            format!("Sent approval for {what}; the agent can execute it now")
+        } else {
+            format!("Sent denial for {what}")
+        };
+        self.set_status(&msg);
+        self.rebuild_activity();
+    }
+
+    /// Lower a process's priority by 5 (to at most 19), audited like a kill.
+    fn renice_selected(&mut self, pid: u32) {
+        let name = self
+            .snapshot
+            .process_tree
+            .processes
+            .get(&pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| pid.to_string());
+        let known = crate::system::kill::current_niceness(pid);
+        let base = known.unwrap_or(0);
+        if base >= 19 {
+            self.set_status(&format!(
+                "{name} is already at the lowest priority (nice 19)"
+            ));
+            return;
+        }
+        let nice = (base + 5).min(19) as i8;
+        let result = crate::system::kill::set_niceness(pid, nice);
+        if let Some(audit) = &self.audit {
+            // A renice frees no memory.
+            audit.append(&AuditEntry::tui_action(
+                ActionKind::Renice(nice),
+                pid,
+                &name,
+                0,
+                result.is_ok(),
+            ));
+        }
+        match result {
+            Ok(_) => self.set_status(&match known {
+                Some(was) => format!("Niced {name} to {nice} (was {was})"),
+                None => format!("Niced {name} to {nice}"),
+            }),
+            Err(e) => self.set_status(&e),
+        }
     }
 
     fn audit_tui_kill(&self, action: ActionKind, pid: u32, result: &KillResult) {
@@ -374,15 +487,12 @@ impl App {
             .map(|p| (p.name.clone(), p.memory_bytes))
             .unwrap_or_default();
         let ok = matches!(result, KillResult::Success(..));
-        audit.append(&AuditEntry::tui_kill(action, pid, &name, mem, ok));
+        audit.append(&AuditEntry::tui_action(action, pid, &name, mem, ok));
     }
 
     pub fn refresh_data(&mut self) {
         self.snapshot = self.collector.refresh();
         self.needs_relayout = true;
-        if self.activity.is_some() {
-            self.rebuild_activity();
-        }
 
         // Record system-level CPU history
         let cpu_val = (self.snapshot.cpu_usage_percent * 100.0) as u64;
@@ -409,6 +519,16 @@ impl App {
         // Validate zoom stack — remove PIDs that no longer exist
         self.zoom_stack
             .retain(|pid| self.snapshot.process_tree.processes.contains_key(pid));
+
+        // Agent requests waiting for you: keep the pill and overlay current.
+        if self.activity.is_some() {
+            self.rebuild_activity();
+        } else if self.tui_approval {
+            self.pending_approvals = self
+                .audit
+                .as_ref()
+                .map_or(0, |a| crate::actions::pending_approvals(&a.tail(500)).len());
+        }
 
         // Clear expired status messages (older than 3 seconds)
         if let Some((_, created)) = &self.status_message
@@ -496,6 +616,7 @@ impl App {
             .map(|(key, (label, value, count, top_pid, _))| {
                 let item = TreemapItem {
                     pid: top_pid,
+                    synthetic: false,
                     label: if count > 1 {
                         format!("{label} ×{count}")
                     } else {
@@ -552,6 +673,7 @@ impl App {
                 })
                 .map(|p| TreemapItem {
                     pid: p.pid,
+                    synthetic: false,
                     label: p.name.clone(),
                     value: subtree.get(&p.pid).copied().unwrap_or(metric.value(p)),
                 })
@@ -569,6 +691,7 @@ impl App {
                 })
                 .map(|p| TreemapItem {
                     pid: p.pid,
+                    synthetic: false,
                     label: p.name.clone(),
                     value: metric.value(p),
                 })
@@ -593,6 +716,7 @@ impl App {
                 let containers: u64 = items.iter().map(|it| it.value).sum();
                 items.push(TreemapItem {
                     pid: 0,
+                    synthetic: true,
                     label: format!("host: {} (not to scale)", self.metric.format(host.value)),
                     value: if containers > 0 {
                         host.value.min(containers)
@@ -662,6 +786,7 @@ impl App {
             let capped_value = other_value.min(max_visible_value);
             items.push(TreemapItem {
                 pid: 0,
+                synthetic: true,
                 label: format!(
                     "Other ({} procs, {})",
                     other_count,
@@ -751,6 +876,13 @@ impl App {
                 Action::None
             };
         }
+        if code == kb.renice {
+            return if let Some(pid) = self.selected_pid() {
+                Action::Renice(pid)
+            } else {
+                Action::None
+            };
+        }
         if code == kb.cycle_color {
             return Action::CycleColorMode;
         }
@@ -805,7 +937,13 @@ impl App {
         if code == self.keybinds.refresh {
             return Action::Refresh;
         }
-        Action::None
+        match code {
+            KeyCode::Up => Action::Navigate(Direction::Up),
+            KeyCode::Down => Action::Navigate(Direction::Down),
+            KeyCode::Char('y') => Action::ApproveSelected,
+            KeyCode::Char('n') => Action::DenySelected,
+            _ => Action::None,
+        }
     }
 
     fn map_key_filter(&self, key: KeyEvent) -> Action {
@@ -829,6 +967,16 @@ impl App {
     pub fn dispatch(&mut self, action: Action) {
         match action {
             Action::Quit => self.running = false,
+            Action::Navigate(direction) if self.input_mode == InputMode::Activity => {
+                if let Some(view) = &mut self.activity {
+                    let last = view.approvals.len().saturating_sub(1);
+                    view.selected = match direction {
+                        Direction::Up => view.selected.saturating_sub(1),
+                        Direction::Down => (view.selected + 1).min(last),
+                        _ => view.selected,
+                    };
+                }
+            }
             Action::Navigate(dir) => self.navigate(dir),
             Action::EnterFilterMode => {
                 self.input_mode = InputMode::Filter;
@@ -866,6 +1014,9 @@ impl App {
             }
             Action::Kill(_) | Action::ForceKill(_) if self.group_view => {
                 self.set_status("App view: press g for process view to kill a process");
+            }
+            Action::Renice(_) if self.group_view => {
+                self.set_status("App view: press g for process view to renice a process");
             }
             Action::CycleMetric => {
                 let gpu = self
@@ -912,6 +1063,11 @@ impl App {
                     self.set_kill_status(result);
                 }
             }
+            Action::Renice(pid) => {
+                if pid != 0 {
+                    self.renice_selected(pid);
+                }
+            }
             Action::ToggleHelp => {
                 self.input_mode = if self.input_mode == InputMode::Help {
                     InputMode::Normal
@@ -926,6 +1082,8 @@ impl App {
             Action::Refresh => {
                 self.refresh_data();
             }
+            Action::ApproveSelected => self.decide_selected(true),
+            Action::DenySelected => self.decide_selected(false),
             Action::ToggleActivity => {
                 if self.input_mode == InputMode::Activity {
                     self.input_mode = InputMode::Normal;
@@ -1119,6 +1277,7 @@ impl App {
                     Some(old_rect) => TreemapRect {
                         rect: old_rect.rect.lerp(&new_rect.rect, t),
                         pid: new_rect.pid,
+                        synthetic: new_rect.synthetic,
                         label: new_rect.label.clone(),
                         value: new_rect.value,
                     },
@@ -1219,7 +1378,9 @@ mod tests {
             metric: SizeMetric::Memory,
             audit: None,
             agent_actions_enabled: false,
+            tui_approval: false,
             activity: None,
+            pending_approvals: 0,
         };
         app.compute_layout(100, 50);
         app
@@ -1311,6 +1472,86 @@ mod tests {
             1,
             "{labels:?}"
         );
+    }
+
+    #[test]
+    fn activity_overlay_approves_and_denies_agent_requests() {
+        use crate::actions::{AuditEntry, AuditLog};
+        let dir = std::env::temp_dir().join(format!("tt-app-approve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let audit = AuditLog {
+            path: dir.join("audit.jsonl"),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for (pid, id) in [(41u32, "aaaa"), (42, "bbbb")] {
+            let mut e = AuditEntry::tui_action(ActionKind::Terminate, pid, "worker", 1 << 20, true);
+            e.actor = crate::actions::Actor::Mcp;
+            e.event = "awaiting_approval".into();
+            e.approval_id = Some(id.into());
+            e.expires_at_unix = Some(now + 600);
+            audit.append(&e);
+        }
+        let mut app =
+            make_test_app_with_processes(vec![make_test_process(1, "a", 1, 0.0)], SortMode::Memory);
+        app.audit = Some(audit);
+        app.dispatch(Action::ToggleActivity);
+        assert_eq!(app.pending_approvals, 2);
+        // Newest first; move to the older request and deny it.
+        app.dispatch(Action::Navigate(Direction::Down));
+        app.dispatch(Action::DenySelected);
+        app.dispatch(Action::ApproveSelected);
+        let entries = app.audit.as_ref().unwrap().tail(10);
+        assert_eq!(crate::actions::decision(&entries, "aaaa"), Some(false));
+        assert_eq!(crate::actions::decision(&entries, "bbbb"), Some(true));
+        assert_eq!(app.pending_approvals, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn approval_selection_follows_the_request_when_new_ones_arrive() {
+        use crate::actions::{AuditEntry, AuditLog};
+        let dir = std::env::temp_dir().join(format!("tt-app-follow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let audit = AuditLog {
+            path: dir.join("audit.jsonl"),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let request = |pid: u32, id: &str| {
+            let mut e = AuditEntry::tui_action(ActionKind::Terminate, pid, "w", 0, true);
+            e.actor = crate::actions::Actor::Mcp;
+            e.event = "awaiting_approval".into();
+            e.approval_id = Some(id.into());
+            e.expires_at_unix = Some(now + 600);
+            e
+        };
+        audit.append(&request(41, "aaaa"));
+        let mut app =
+            make_test_app_with_processes(vec![make_test_process(1, "a", 1, 0.0)], SortMode::Memory);
+        app.audit = Some(AuditLog {
+            path: audit.path.clone(),
+        });
+        app.dispatch(Action::ToggleActivity);
+        // A new request arrives while the user is looking at "aaaa".
+        audit.append(&request(42, "bbbb"));
+        app.rebuild_activity();
+        let view = app.activity.as_ref().unwrap();
+        assert_eq!(view.approvals[0].approval_id.as_deref(), Some("bbbb"));
+        assert_eq!(
+            view.approvals[view.selected].approval_id.as_deref(),
+            Some("aaaa"),
+            "highlight stays on the request being read"
+        );
+        app.dispatch(Action::ApproveSelected);
+        let entries = audit.tail(10);
+        assert_eq!(crate::actions::decision(&entries, "aaaa"), Some(true));
+        assert_eq!(crate::actions::decision(&entries, "bbbb"), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

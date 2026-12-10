@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added (v0.6: humans in the loop)
+- `[agent] approval = "tui"`: agent executions wait for the user's decision in the TUI. The status bar shows `⚠ N approvals`; the `a` overlay lists requests (actor, action, targets, memory, notes, expiry) with `y` approve, `n` deny and `↑↓` select. Decisions go to the audit log (`approved` / `denied` events).
+- `execute_action` and the CLI return `awaiting_approval` with an `approval_id` (CLI exit code 3); `treetop wait --until approved:ID` (exit 1 on denial) and the MCP tool `await_approval` wait for the decision. `approval_ttl_secs` (default 600) sets how long a request can wait.
+- Per-process `cpu_time_ms` (lifetime CPU) and `peak_memory_bytes` (Linux `VmHWM`, macOS lifetime max footprint, Windows peak working set) in `--json` output; group rollups sum them. The detail panel shows CPU time and peak memory.
+- `treetop agents [--json]` and the MCP tool `agent_usage`: per coding agent tree, processes by role, memory now and at peak, CPU time, CPU %, ports and the busiest descendant. The activity overlay lists coding agents.
+- `diagnose`: `agent_cpu_hog` when an agent tree keeps 1.5+ cores busy, suggesting a renice.
+- TUI: `n` lowers the selected process's priority by 5 (`keybinds.renice`), audited like TUI kills.
+- macOS: per-process disk I/O (and so the I/O rate, `--sort io` and the I/O size metric) through `proc_pid_rusage`.
+
+### Changed (v0.6)
+- `ports`, `actions` and `agents` text output stop quietly when the reader goes away (`| head`).
+- Synthetic treemap tiles ("Other", the capped host tile) are flagged explicitly; a real PID 0 process (macOS `kernel_task`) keeps its size line.
+- Plans waiting for approval are no longer also listed as awaiting confirmation.
+
 ### Added (v0.5: modern workloads)
 - Listening ports on Linux, macOS and Windows: `listening_ports` on every process, a Ports line in the detail panel, `treetop ports [--port N] [--json]` (exit 1 if nothing listens on N) and the MCP tool `find_port`.
 - Containers on Linux (docker, podman, kubernetes, lxc, systemd-nspawn) from cgroups, named through the Docker/Podman socket when reachable: `container` on every process, `--group-by container` / MCP `list_groups by=container`, and a containers view on `g` in the TUI.

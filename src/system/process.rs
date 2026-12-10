@@ -69,6 +69,12 @@ pub struct ProcessExtras {
     pub gpu_memory_bytes: Option<u64>,
     /// Disk read + write bytes per second since the previous refresh.
     pub io_rate_bytes: Option<u64>,
+    /// CPU time used over the process's lifetime, in milliseconds.
+    pub cpu_time_ms: Option<u64>,
+    /// Highest resident memory the process has reached.
+    pub peak_memory_bytes: Option<u64>,
+    /// Seconds since the process started.
+    pub run_time_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug)]

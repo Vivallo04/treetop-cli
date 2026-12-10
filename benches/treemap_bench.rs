@@ -15,6 +15,7 @@ fn make_items(n: usize) -> Vec<TreemapItem> {
     (0..n)
         .map(|i| TreemapItem {
             pid: i as u32 + 1,
+            synthetic: false,
             label: format!("proc_{i}"),
             value: ((n - i) as u64 + 1) * 1024,
         })

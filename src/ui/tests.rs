@@ -120,6 +120,7 @@ fn snapshot_statusbar() {
             &make_theme(),
             true,
             "Apps",
+            0,
         );
     });
 
@@ -139,6 +140,7 @@ fn narrow_statusbar_keeps_essentials_and_never_clips_a_pill() {
                 &make_theme(),
                 false,
                 "Apps",
+                0,
             );
         });
         assert!(output.contains("Quit"), "{width}: {output}");
@@ -169,6 +171,7 @@ fn group_view_statusbar_offers_switch_back() {
             &make_theme(),
             false,
             "Procs",
+            0,
         );
     });
     assert!(output.contains("Procs"), "{output}");
@@ -250,6 +253,7 @@ fn snapshot_treemap_widget() {
         ColoredTreemapRect {
             rect: LayoutRect::new(0.0, 0.0, 20.0, 6.0),
             pid: 1,
+            synthetic: false,
             label: "alpha".to_string(),
             value: 200_000_000,
             color: ratatui::style::Color::Rgb(120, 200, 140),
@@ -257,6 +261,7 @@ fn snapshot_treemap_widget() {
         ColoredTreemapRect {
             rect: LayoutRect::new(20.0, 0.0, 20.0, 6.0),
             pid: 2,
+            synthetic: false,
             label: "beta".to_string(),
             value: 120_000_000,
             color: ratatui::style::Color::Rgb(200, 160, 90),
@@ -285,6 +290,7 @@ fn snapshot_treemap_selected_warm_block() {
         ColoredTreemapRect {
             rect: LayoutRect::new(0.0, 0.0, 24.0, 7.0),
             pid: 1,
+            synthetic: false,
             label: "critical".to_string(),
             value: 600_000_000,
             color: ratatui::style::Color::Rgb(249, 115, 22),
@@ -292,6 +298,7 @@ fn snapshot_treemap_selected_warm_block() {
         ColoredTreemapRect {
             rect: LayoutRect::new(24.0, 0.0, 16.0, 7.0),
             pid: 2,
+            synthetic: false,
             label: "normal".to_string(),
             value: 120_000_000,
             color: ratatui::style::Color::Rgb(16, 185, 129),
@@ -320,6 +327,7 @@ fn snapshot_treemap_other_group_present() {
         ColoredTreemapRect {
             rect: LayoutRect::new(0.0, 0.0, 26.0, 7.0),
             pid: 0,
+            synthetic: true,
             label: "Other (349 procs, 1.4 GB)".to_string(),
             value: 1_400_000_000,
             color: ratatui::style::Color::Rgb(49, 50, 68),
@@ -327,6 +335,7 @@ fn snapshot_treemap_other_group_present() {
         ColoredTreemapRect {
             rect: LayoutRect::new(26.0, 0.0, 14.0, 7.0),
             pid: 42,
+            synthetic: false,
             label: "brave".to_string(),
             value: 420_000_000,
             color: ratatui::style::Color::Rgb(239, 68, 68),
@@ -355,6 +364,7 @@ fn snapshot_treemap_mixed_palette() {
         ColoredTreemapRect {
             rect: LayoutRect::new(0.0, 0.0, 18.0, 8.0),
             pid: 1,
+            synthetic: false,
             label: "brave".to_string(),
             value: 400_000_000,
             color: ratatui::style::Color::Rgb(96, 165, 250),
@@ -362,6 +372,7 @@ fn snapshot_treemap_mixed_palette() {
         ColoredTreemapRect {
             rect: LayoutRect::new(18.0, 0.0, 16.0, 8.0),
             pid: 2,
+            synthetic: false,
             label: "code".to_string(),
             value: 360_000_000,
             color: ratatui::style::Color::Rgb(251, 146, 60),
@@ -369,6 +380,7 @@ fn snapshot_treemap_mixed_palette() {
         ColoredTreemapRect {
             rect: LayoutRect::new(34.0, 0.0, 14.0, 4.0),
             pid: 3,
+            synthetic: false,
             label: "node".to_string(),
             value: 180_000_000,
             color: ratatui::style::Color::Rgb(45, 212, 191),
@@ -376,6 +388,7 @@ fn snapshot_treemap_mixed_palette() {
         ColoredTreemapRect {
             rect: LayoutRect::new(34.0, 4.0, 14.0, 4.0),
             pid: 0,
+            synthetic: true,
             label: "other".to_string(),
             value: 140_000_000,
             color: ratatui::style::Color::Rgb(49, 50, 68),
@@ -404,6 +417,7 @@ fn snapshot_treemap_flush_tiles() {
         ColoredTreemapRect {
             rect: LayoutRect::new(0.0, 0.0, 16.0, 8.0),
             pid: 11,
+            synthetic: false,
             label: "code".to_string(),
             value: 300_000_000,
             color: ratatui::style::Color::Rgb(251, 146, 60),
@@ -411,6 +425,7 @@ fn snapshot_treemap_flush_tiles() {
         ColoredTreemapRect {
             rect: LayoutRect::new(16.0, 0.0, 16.0, 8.0),
             pid: 22,
+            synthetic: false,
             label: "brave".to_string(),
             value: 280_000_000,
             color: ratatui::style::Color::Rgb(96, 165, 250),
@@ -418,6 +433,7 @@ fn snapshot_treemap_flush_tiles() {
         ColoredTreemapRect {
             rect: LayoutRect::new(32.0, 0.0, 16.0, 8.0),
             pid: 33,
+            synthetic: false,
             label: "node".to_string(),
             value: 180_000_000,
             color: ratatui::style::Color::Rgb(45, 212, 191),
@@ -445,14 +461,18 @@ fn activity_overlay_fits_small_terminals_by_dropping_old_entries() {
     use crate::actions::{ActionKind, AuditEntry};
     use crate::app::ActivityView;
     let entries: Vec<AuditEntry> = (0..20)
-        .map(|i| AuditEntry::tui_kill(ActionKind::Terminate, 100 + i, "worker", 1 << 20, true))
+        .map(|i| AuditEntry::tui_action(ActionKind::Terminate, 100 + i, "worker", 1 << 20, true))
         .collect();
     let view = ActivityView {
+        tui_approval: false,
         agent_actions_enabled: false,
         audit_path: Some("/tmp/audit.jsonl".into()),
         entries,
         pending: vec![],
         findings: vec![],
+        approvals: Vec::new(),
+        selected: 0,
+        agents: Vec::new(),
     };
     let big = render_to_string(110, 50, |frame| {
         crate::ui::activity::render(frame, frame.area(), &view, &make_theme())
@@ -474,4 +494,44 @@ fn activity_overlay_fits_small_terminals_by_dropping_old_entries() {
         small.contains("log: /tmp/audit.jsonl"),
         "footer kept: {small}"
     );
+}
+
+#[test]
+fn approvals_list_scrolls_to_keep_the_selection_visible() {
+    use crate::actions::{ActionKind, AuditEntry};
+    use crate::app::ActivityView;
+    let approvals: Vec<AuditEntry> = (0..8)
+        .map(|i| {
+            let mut e = AuditEntry::tui_action(ActionKind::Terminate, 200 + i, "req", 0, true);
+            e.event = "awaiting_approval".into();
+            e.approval_id = Some(format!("id{i}"));
+            e
+        })
+        .collect();
+    let view = |selected| ActivityView {
+        tui_approval: true,
+        agent_actions_enabled: true,
+        audit_path: None,
+        entries: vec![],
+        pending: vec![],
+        findings: vec![],
+        approvals: approvals.clone(),
+        selected,
+        agents: Vec::new(),
+    };
+    let render = |v: &ActivityView| {
+        render_to_string(110, 50, |frame| {
+            crate::ui::activity::render(frame, frame.area(), v, &make_theme())
+        })
+    };
+    let top = render(&view(0));
+    assert!(
+        top.contains("req [200]") && !top.contains("req [205]"),
+        "{top}"
+    );
+    assert!(top.contains("3 more below"), "{top}");
+    let bottom = render(&view(7));
+    assert!(bottom.contains("req [207]"), "selected row shown: {bottom}");
+    assert!(bottom.contains("3 newer above"), "{bottom}");
+    assert!(bottom.contains("approve here"), "{bottom}");
 }

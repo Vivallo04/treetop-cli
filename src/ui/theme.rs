@@ -459,6 +459,7 @@ impl Theme {
 pub struct ColoredTreemapRect {
     pub rect: crate::treemap::node::LayoutRect,
     pub pid: u32,
+    pub synthetic: bool,
     pub label: String,
     pub value: u64,
     pub color: Color,
@@ -469,6 +470,7 @@ impl ColoredTreemapRect {
         Self {
             rect: base.rect.clone(),
             pid: base.pid,
+            synthetic: base.synthetic,
             label: base.label.clone(),
             value: base.value,
             color,
@@ -505,7 +507,7 @@ pub fn colorize_rects(
     }
 
     for rect in &mut colored {
-        if rect.pid == 0 {
+        if rect.synthetic {
             rect.color = theme.other_group_bg;
         }
     }
@@ -745,6 +747,7 @@ mod tests {
         TreemapRect {
             rect: LayoutRect::new(0.0, 0.0, 10.0, 10.0),
             pid,
+            synthetic: pid == 0,
             label: format!("proc_{pid}"),
             value,
         }

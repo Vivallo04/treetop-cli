@@ -34,6 +34,18 @@ pub struct AgentConfig {
     pub audit_log: Option<PathBuf>,
     /// Let renice lower niceness (raise priority). Usually needs root too.
     pub allow_priority_raise: bool,
+    /// "token" (default): a dry-run token is enough to execute. "tui": an
+    /// agent's execution also waits for a human to approve it in the TUI.
+    pub approval: String,
+    /// With approval = "tui": how long a request stays approvable.
+    pub approval_ttl_secs: u64,
+}
+
+impl AgentConfig {
+    /// Agent executions wait for a human decision in the TUI.
+    pub fn needs_approval(&self) -> bool {
+        self.approval.eq_ignore_ascii_case("tui")
+    }
 }
 
 impl Default for AgentConfig {
@@ -47,6 +59,8 @@ impl Default for AgentConfig {
             protected: Vec::new(),
             audit_log: None,
             allow_priority_raise: false,
+            approval: "token".to_string(),
+            approval_ttl_secs: 600,
         }
     }
 }
@@ -129,6 +143,8 @@ pub struct KeybindsConfig {
     pub filter: String,
     pub kill: String,
     pub force_kill: String,
+    /// Lower the selected process's priority (nice +5).
+    pub renice: String,
     pub cycle_color: String,
     pub cycle_theme: String,
     pub toggle_detail: String,
@@ -149,6 +165,7 @@ impl Default for KeybindsConfig {
             filter: "/".to_string(),
             kill: "k".to_string(),
             force_kill: "K".to_string(),
+            renice: "n".to_string(),
             cycle_color: "c".to_string(),
             cycle_theme: "t".to_string(),
             toggle_detail: "d".to_string(),

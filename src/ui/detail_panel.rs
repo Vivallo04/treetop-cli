@@ -48,8 +48,28 @@ pub fn render(
         detail_line("PPID", process.ppid.to_string(), theme),
         detail_line("Name", process.name.clone(), theme),
         detail_line("Cmd", cmd_display, theme),
-        detail_line("Memory", mem_str, theme),
-        detail_line("CPU", format!("{:.1}%", process.cpu_percent), theme),
+        detail_line(
+            "Memory",
+            match process.extras.peak_memory_bytes {
+                Some(peak) if peak > process.memory_bytes => {
+                    format!("{mem_str} (peak {})", format_bytes(peak))
+                }
+                _ => mem_str,
+            },
+            theme,
+        ),
+        detail_line(
+            "CPU",
+            match process.extras.cpu_time_ms {
+                Some(ms) => format!(
+                    "{:.1}% · {} total",
+                    process.cpu_percent,
+                    crate::format::format_cpu_time(ms)
+                ),
+                None => format!("{:.1}%", process.cpu_percent),
+            },
+            theme,
+        ),
         detail_line(
             "User",
             process.user_id.as_deref().unwrap_or("N/A").to_string(),

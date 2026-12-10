@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use libproc::libproc::bsd_info::BSDInfo;
 use libproc::libproc::file_info::{ListFDs, ProcFDType, pidfdinfo};
 use libproc::libproc::net_info::{SocketFDInfo, SocketInfoKind, TcpSIState};
+use libproc::libproc::pid_rusage::{RUsageInfoV2, RUsageInfoV4, pidrusage};
 use libproc::libproc::proc_pid::{listpidinfo, pidinfo};
 use libproc::processes::{ProcFilter, pids_by_type};
 
@@ -37,9 +38,17 @@ impl PlatformExtensions for Platform {
         }
     }
 
-    fn process_io(_pid: u32) -> Option<IoStats> {
-        // macOS doesn't expose per-process I/O bytes easily
-        None
+    fn process_io(pid: u32) -> Option<IoStats> {
+        let usage = pidrusage::<RUsageInfoV2>(pid as i32).ok()?;
+        Some(IoStats {
+            read_bytes: usage.ri_diskio_bytesread,
+            write_bytes: usage.ri_diskio_byteswritten,
+        })
+    }
+
+    fn process_peak_memory(pid: u32) -> Option<u64> {
+        let usage = pidrusage::<RUsageInfoV4>(pid as i32).ok()?;
+        Some(usage.ri_lifetime_max_phys_footprint).filter(|&b| b > 0)
     }
 
     fn listening_ports() -> HashMap<u32, Vec<ListenPort>> {
