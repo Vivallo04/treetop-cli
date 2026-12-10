@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod detail_panel;
 pub mod header;
 pub mod help;
@@ -138,6 +139,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // Help overlay — rendered last to appear on top
     if app.show_help() {
         help::render(frame, frame.area(), &app.help_entries(), &app.theme);
+    }
+    if let Some(view) = &app.activity {
+        activity::render(frame, frame.area(), view, &app.theme);
     }
 }
 

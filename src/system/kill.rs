@@ -24,20 +24,20 @@ pub fn kill_process(sys: &System, pid: u32, signal: Signal) -> KillResult {
             };
             match process.kill_with(signal) {
                 Some(true) => KillResult::Success(pid, signal_name),
-                Some(false) => {
-                    // Some platforms may reject a specific signal but still permit force kill.
-                    if process.kill() {
-                        KillResult::Success(pid, signal_name)
-                    } else {
-                        KillResult::Failed(format!("Failed to send {signal_name} to PID {pid}"))
-                    }
-                }
+                // The OS refused this signal. Never escalate on the caller's
+                // behalf (SIGTERM must not silently become SIGKILL).
+                Some(false) => KillResult::Failed(format!(
+                    "Failed to send {signal_name} to PID {pid} (permission denied?)"
+                )),
                 None => {
-                    // Signal not supported on this platform, fall back to kill()
-                    if process.kill() {
+                    // Signal not representable on this platform. On Windows,
+                    // "terminate" is TerminateProcess, which kill() performs.
+                    if cfg!(windows) && process.kill() {
                         KillResult::Success(pid, signal_name)
                     } else {
-                        KillResult::Failed(format!("Failed to kill PID {pid} (permission denied?)"))
+                        KillResult::Failed(format!(
+                            "{signal_name} is not supported for PID {pid} on this platform"
+                        ))
                     }
                 }
             }

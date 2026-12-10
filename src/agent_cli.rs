@@ -1,0 +1,296 @@
+//! CLI front ends for the agent subcommands: kill, diagnose, wait, actions.
+//!
+//! Exit codes: 0 success; 1 refused or failed (policy, token, protected,
+//! signal error, or `--fail-on` threshold reached); 2 usage error (clap);
+//! 124 `wait` timed out.
+
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+use color_eyre::Result;
+use serde_json::json;
+
+use crate::actions::{self, ActionError, ActionKind, Actor, AuditEntry, AuditLog, Guard};
+use crate::config::Config;
+use crate::diagnose::{self, Severity};
+use crate::system::collector::Collector;
+use crate::wait::Condition;
+
+pub struct KillArgs {
+    pub pid: u32,
+    pub signal: String,
+    pub tree: bool,
+    pub confirm: Option<String>,
+    pub yes: bool,
+    pub json: bool,
+}
+
+fn mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn print_json(v: &impl serde::Serialize) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer_pretty(&mut out, v)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn error_kind(e: &ActionError) -> &'static str {
+    match e {
+        ActionError::NotFound(_) => "not_found",
+        ActionError::Policy(_) => "policy",
+        ActionError::Token(_) => "token",
+        ActionError::RateLimited(_) => "rate_limited",
+        ActionError::Protected(_) => "protected",
+    }
+}
+
+fn report_error(e: &ActionError, as_json: bool) -> Result<i32> {
+    if as_json {
+        print_json(&json!({"error": {"kind": error_kind(e), "message": e.to_string()}}))?;
+    } else {
+        eprintln!("treetop: refused: {e}");
+    }
+    Ok(1)
+}
+
+pub fn kill(config: &Config, args: KillArgs) -> Result<i32> {
+    let action = ActionKind::parse(&args.signal).expect("clap validates --signal");
+    let mut collector = Collector::new();
+    let snap = collector.refresh();
+    let guard = Guard {
+        tree: &snap.process_tree,
+        policy: &config.agent,
+        self_pid: std::process::id(),
+    };
+    let secret = actions::load_or_create_secret();
+    let audit = AuditLog::from_policy(&config.agent);
+    let sys = collector.system();
+
+    if args.confirm.is_none() && !args.yes {
+        // Dry run.
+        let plan = match actions::plan(&guard, sys, args.pid, action, args.tree, &secret) {
+            Ok(p) => p,
+            Err(e) => return report_error(&e, args.json),
+        };
+        let root_name = snap
+            .process_tree
+            .processes
+            .get(&args.pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        audit.append(&AuditEntry::planned(Actor::Cli, &plan, &root_name));
+        if args.json {
+            print_json(&plan)?;
+            return Ok(0);
+        }
+        let verb = match action {
+            ActionKind::Terminate => "terminate",
+            ActionKind::Kill => "force-kill",
+        };
+        println!(
+            "DRY RUN: would {verb} {} process(es), freeing up to {}",
+            plan.targets.len(),
+            mb(plan.memory_freed_bytes)
+        );
+        for t in &plan.targets {
+            println!("  {:>7}  {:<24} {:>10}", t.pid, t.name, mb(t.memory_bytes));
+        }
+        for b in &plan.blocked {
+            println!("  {:>7}  {:<24} skipped: {}", b.pid, b.name, b.reason);
+        }
+        match (&plan.policy_error, &plan.token) {
+            (Some(err), _) => println!("\nNot allowed: {err}"),
+            (None, Some(tok)) => {
+                let tree = if args.tree { " --tree" } else { "" };
+                let sig = if action == ActionKind::Kill {
+                    " --signal kill"
+                } else {
+                    ""
+                };
+                println!(
+                    "\nTo execute within {}s:\n  treetop kill {}{tree}{sig} --confirm {tok}",
+                    config.agent.token_ttl_secs, args.pid
+                );
+            }
+            (None, None) => println!("\nNothing to do."),
+        }
+        return Ok(0);
+    }
+
+    match actions::execute(
+        &guard,
+        sys,
+        args.pid,
+        action,
+        args.tree,
+        args.confirm.as_deref(),
+        &secret,
+        &audit,
+        Actor::Cli,
+    ) {
+        Ok(result) => {
+            let code = if result.failed == 0 { 0 } else { 1 };
+            if args.json {
+                print_json(&result)?;
+            } else {
+                for o in &result.outcomes {
+                    let mark = if o.ok { "ok  " } else { "FAIL" };
+                    println!("{mark} {:>7} {:<24} {}", o.pid, o.name, o.message);
+                }
+                println!(
+                    "{} succeeded, {} failed, up to {} freed",
+                    result.succeeded,
+                    result.failed,
+                    mb(result.memory_freed_bytes)
+                );
+            }
+            Ok(code)
+        }
+        Err(e) => report_error(&e, args.json),
+    }
+}
+
+pub fn diagnose(
+    duration_ms: u64,
+    samples: usize,
+    fail_on: Option<&str>,
+    as_json: bool,
+) -> Result<i32> {
+    let samples = samples.max(2);
+    let gap = Duration::from_millis(duration_ms / (samples as u64 - 1).max(1))
+        .max(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+    let mut collector = Collector::new();
+    let started = Instant::now();
+    let mut snaps = Vec::with_capacity(samples);
+    for i in 0..samples {
+        if i > 0 {
+            std::thread::sleep(gap);
+        }
+        snaps.push(collector.refresh());
+    }
+    let report = diagnose::analyse(
+        &snaps,
+        started.elapsed().as_millis() as u64,
+        std::process::id(),
+    );
+    if as_json {
+        print_json(&report)?;
+    } else {
+        println!(
+            "status: {:?}  (memory {}% used, {} samples over {:.1}s)",
+            report.status,
+            report.memory_used_percent,
+            report.samples,
+            report.duration_ms as f64 / 1000.0
+        );
+        if report.findings.is_empty() {
+            println!("no findings");
+        }
+        for f in &report.findings {
+            let tag = match f.severity {
+                Severity::Critical => "CRIT",
+                Severity::Warning => "WARN",
+                Severity::Info => "info",
+                Severity::Ok => "ok",
+            };
+            println!("[{tag}] {:<22} {}", f.kind, f.summary);
+            println!("       {:<22} -> {}", "", f.suggestion);
+        }
+    }
+    let threshold = fail_on.and_then(Severity::parse);
+    Ok(match threshold {
+        Some(t) if report.status >= t => 1,
+        _ => 0,
+    })
+}
+
+pub fn wait(until: &[String], timeout_ms: u64, interval_ms: u64, as_json: bool) -> Result<i32> {
+    let conds: Vec<Condition> = match until.iter().map(|u| Condition::parse(u)).collect() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("treetop: invalid --until: {e}");
+            return Ok(2);
+        }
+    };
+    let interval = Duration::from_millis(interval_ms).max(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+    let mut collector = Collector::new();
+    let started = Instant::now();
+    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+    loop {
+        let snap = collector.refresh();
+        let status: Vec<_> = conds.iter().map(|c| c.evaluate(&snap)).collect();
+        let all = status.iter().all(|s| s.met);
+        let elapsed = started.elapsed().as_millis() as u64;
+        let timed_out = !all && timeout_ms > 0 && elapsed >= timeout_ms;
+        if all || timed_out {
+            if as_json {
+                print_json(&json!({
+                    "met": all,
+                    "timed_out": timed_out,
+                    "elapsed_ms": elapsed,
+                    "conditions": status,
+                }))?;
+            } else {
+                let head = if all { "met" } else { "timed out" };
+                let now: Vec<String> = status.iter().map(|s| s.current.clone()).collect();
+                println!(
+                    "{head} after {:.1}s: {}",
+                    elapsed as f64 / 1000.0,
+                    now.join("; ")
+                );
+            }
+            return Ok(if all { 0 } else { 124 });
+        }
+        std::thread::sleep(interval);
+    }
+}
+
+pub fn list_actions(config: &Config, limit: usize, as_json: bool) -> Result<i32> {
+    let audit = AuditLog::from_policy(&config.agent);
+    let entries = audit.tail(limit);
+    if as_json {
+        print_json(&json!({
+            "audit_log": audit.path,
+            "agent_actions_enabled": config.agent.allow_actions,
+            "entries": entries,
+        }))?;
+        return Ok(0);
+    }
+    println!(
+        "audit log: {}  (agent actions {})",
+        audit.path.display(),
+        if config.agent.allow_actions {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
+    if entries.is_empty() {
+        println!("no actions recorded");
+    }
+    println!(
+        "{:>8}  {:<5} {:<8} {:<4} {:>7}  {:<20} {:>7}  {:>4}  {:>10}",
+        "when", "actor", "event", "sig", "pid", "name", "targets", "ok", "memory"
+    );
+    for e in &entries {
+        println!(
+            "{:>8}  {:<5} {:<8} {:<4} {:>7}  {:<20} {:>7}  {:>4}  {:>10}",
+            actions::ago(e.ts_unix),
+            format!("{:?}", e.actor).to_lowercase(),
+            e.event,
+            e.action.policy_name(),
+            e.root_pid,
+            e.root_name.chars().take(20).collect::<String>(),
+            e.targets,
+            if e.event == "planned" {
+                "-".to_string()
+            } else {
+                e.succeeded.to_string()
+            },
+            mb(e.memory_bytes)
+        );
+    }
+    Ok(0)
+}

@@ -1,8 +1,11 @@
 //! Model Context Protocol server over stdio (`treetop mcp`).
 //!
-//! Newline-delimited JSON-RPC 2.0. All tools in this version are
-//! read-only. Command lines are omitted unless a tool call asks for them,
-//! because they can contain tokens or other secrets.
+//! Newline-delimited JSON-RPC 2.0. Inspection tools are read-only. The
+//! two action tools follow plan -> confirm: `plan_action` is a dry run that
+//! returns a short-lived token, and `execute_action` needs that token plus
+//! `allow_actions = true` under [agent] in the user's config. Command lines
+//! are omitted unless a tool call asks for them, because they can contain
+//! tokens or other secrets.
 
 use std::io::{BufRead, Write};
 use std::time::{Duration, Instant};
@@ -10,6 +13,8 @@ use std::time::{Duration, Instant};
 use color_eyre::Result;
 use serde_json::{Value, json};
 
+use crate::actions::{self, ActionKind, Actor, AuditEntry, AuditLog, Guard};
+use crate::config::Config;
 use crate::export::{ExportOptions, ExportSort, JsonSnapshot};
 use crate::system::collector::Collector;
 use crate::system::grouping::{self, GroupBy};
@@ -22,12 +27,16 @@ system_overview, then drill down with top_processes, list_groups, find_processes
 process_detail and process_tree. Memory is resident set size in bytes. \
 `subtree_memory_bytes` includes descendants. Groups of kind `agent` are a coding agent \
 plus everything it spawned. Command lines are omitted unless include_command is true. \
-All tools are read-only.";
+To stop a process: plan_action first (a dry run that shows targets, protected processes \
+and memory freed, and returns a token), show the plan to the user, then execute_action with \
+the token. Execution is off unless the user enabled it in their config; protected system \
+processes and your own ancestors are never touched. Use diagnose for a quick health check \
+and recent_actions to see what was done.";
 
-pub fn run_stdio() -> Result<()> {
+pub fn run_stdio(config: Config) -> Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
-    let mut server = Server::new();
+    let mut server = Server::with_config(config);
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -44,6 +53,8 @@ pub fn run_stdio() -> Result<()> {
 pub struct Server {
     collector: Option<Collector>,
     last_refresh: Option<Instant>,
+    config: Config,
+    secret: Option<Vec<u8>>,
 }
 
 impl Default for Server {
@@ -54,9 +65,15 @@ impl Default for Server {
 
 impl Server {
     pub fn new() -> Self {
+        Self::with_config(Config::default())
+    }
+
+    pub fn with_config(config: Config) -> Self {
         Self {
             collector: None,
             last_refresh: None,
+            config,
+            secret: None,
         }
     }
 
@@ -147,6 +164,10 @@ impl Server {
             "find_processes" => self.find_processes(&args),
             "process_detail" => self.process_detail(&args),
             "process_tree" => self.process_tree(&args),
+            "plan_action" => self.plan_action(&args),
+            "execute_action" => self.execute_action(&args),
+            "diagnose" => self.diagnose(&args),
+            "recent_actions" => self.recent_actions(&args),
             _ => return Err((-32602, format!("unknown tool: {name}"))),
         };
         Ok(match outcome {
@@ -315,6 +336,130 @@ impl Server {
     }
 }
 
+impl Server {
+    fn action_args(args: &Value) -> Result<(u32, ActionKind, bool), String> {
+        let pid = arg_pid(args)?;
+        let signal = args.get("signal").and_then(Value::as_str).unwrap_or("term");
+        let action = ActionKind::parse(signal)
+            .ok_or_else(|| format!("signal must be term or kill, got `{signal}`"))?;
+        Ok((pid, action, arg_bool(args, "include_children")))
+    }
+
+    fn secret(&mut self) -> Vec<u8> {
+        self.secret
+            .get_or_insert_with(actions::load_or_create_secret)
+            .clone()
+    }
+
+    fn plan_action(&mut self, args: &Value) -> Result<Value, String> {
+        let (pid, action, children) = Self::action_args(args)?;
+        let secret = self.secret();
+        let snap = self.snapshot();
+        let sys = self
+            .collector
+            .as_ref()
+            .expect("snapshot sets collector")
+            .system();
+        let guard = Guard {
+            tree: &snap.process_tree,
+            policy: &self.config.agent,
+            self_pid: std::process::id(),
+        };
+        let plan = actions::plan(&guard, sys, pid, action, children, &secret)
+            .map_err(|e| e.to_string())?;
+        let name = snap
+            .process_tree
+            .processes
+            .get(&pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        AuditLog::from_policy(&self.config.agent).append(&AuditEntry::planned(
+            Actor::Mcp,
+            &plan,
+            &name,
+        ));
+        let mut v = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
+        v["next_step"] = json!(if plan.allowed && plan.token.is_some() {
+            "Show this plan to the user. If they agree, call execute_action with the same pid, signal, include_children and this token before it expires."
+        } else {
+            "Execution is not allowed (see policy_error). Tell the user; they can enable it under [agent] in their treetop config."
+        });
+        Ok(v)
+    }
+
+    fn execute_action(&mut self, args: &Value) -> Result<Value, String> {
+        let (pid, action, children) = Self::action_args(args)?;
+        let token = args
+            .get("token")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let secret = self.secret();
+        let snap = self.snapshot();
+        let sys = self
+            .collector
+            .as_ref()
+            .expect("snapshot sets collector")
+            .system();
+        let guard = Guard {
+            tree: &snap.process_tree,
+            policy: &self.config.agent,
+            self_pid: std::process::id(),
+        };
+        let audit = AuditLog::from_policy(&self.config.agent);
+        let result = actions::execute(
+            &guard,
+            sys,
+            pid,
+            action,
+            children,
+            token.as_deref(),
+            &secret,
+            &audit,
+            Actor::Mcp,
+        )
+        .map_err(|e| e.to_string())?;
+        serde_json::to_value(&result).map_err(|e| e.to_string())
+    }
+
+    fn diagnose(&mut self, args: &Value) -> Result<Value, String> {
+        let duration = args
+            .get("duration_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(2000)
+            .min(30_000);
+        let started = Instant::now();
+        let first = self.snapshot();
+        std::thread::sleep(
+            Duration::from_millis(duration).max(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL),
+        );
+        let second = self.snapshot();
+        let report = crate::diagnose::analyse(
+            &[first, second],
+            started.elapsed().as_millis() as u64,
+            std::process::id(),
+        );
+        serde_json::to_value(&report).map_err(|e| e.to_string())
+    }
+
+    fn recent_actions(&mut self, args: &Value) -> Result<Value, String> {
+        let limit = arg_usize(args, "limit", 20, 200)?;
+        let audit = AuditLog::from_policy(&self.config.agent);
+        let entries = audit.tail(limit.max(50));
+        let pending: Vec<_> = actions::pending_plans(&entries)
+            .into_iter()
+            .cloned()
+            .collect();
+        let skip = entries.len().saturating_sub(limit);
+        Ok(json!({
+            "agent_actions_enabled": self.config.agent.allow_actions,
+            "allowed_signals": self.config.agent.allowed_signals,
+            "max_actions_per_minute": self.config.agent.max_actions_per_minute,
+            "pending_plans": pending,
+            "entries": entries[skip..],
+        }))
+    }
+}
+
 fn build_tree_node(
     tree: &crate::system::process::ProcessTree,
     sizes: &std::collections::HashMap<u32, u64>,
@@ -465,6 +610,47 @@ fn tool_definitions() -> Value {
             }, "required": ["pid"], "additionalProperties": false},
             "annotations": read_only,
         },
+        {
+            "name": "plan_action",
+            "title": "Plan an action (dry run)",
+            "description": "Dry run of terminating (signal=term) or force-killing (signal=kill) a process, optionally with its descendants. Changes nothing. Returns the targets, protected processes that would be skipped, memory freed, whether policy allows it, and a short-lived token for execute_action.",
+            "inputSchema": {"type": "object", "properties": {
+                "pid": {"type": "integer", "minimum": 0},
+                "signal": {"type": "string", "enum": ["term", "kill"], "description": "Default term"},
+                "include_children": {"type": "boolean", "description": "Also stop every descendant (children first). Default false."},
+            }, "required": ["pid"], "additionalProperties": false},
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false},
+        },
+        {
+            "name": "execute_action",
+            "title": "Execute a planned action",
+            "description": "Execute a plan from plan_action. Needs the plan's token and identical pid, signal and include_children. Refused if the processes changed since planning, the token expired, the user has not enabled agent actions, or the rate limit is reached. Never escalates term to kill.",
+            "inputSchema": {"type": "object", "properties": {
+                "pid": {"type": "integer", "minimum": 0},
+                "signal": {"type": "string", "enum": ["term", "kill"], "description": "Default term"},
+                "include_children": {"type": "boolean", "description": "Default false"},
+                "token": {"type": "string", "description": "Token returned by plan_action"},
+            }, "required": ["pid", "token"], "additionalProperties": false},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false},
+        },
+        {
+            "name": "diagnose",
+            "title": "Diagnose",
+            "description": "Sample twice and report findings: memory and swap pressure, runaway CPU, memory growth (possible leaks), zombies, duplicate dev servers, heavy coding-agent trees. Each finding has a severity and a suggested next step.",
+            "inputSchema": {"type": "object", "properties": {
+                "duration_ms": {"type": "integer", "minimum": 0, "maximum": 30000, "description": "Time between samples. Default 2000."},
+            }, "additionalProperties": false},
+            "annotations": read_only,
+        },
+        {
+            "name": "recent_actions",
+            "title": "Recent actions",
+            "description": "The audit log: recent planned and executed actions from agents and the TUI, pending plans, and the current agent policy.",
+            "inputSchema": {"type": "object", "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 20"},
+            }, "additionalProperties": false},
+            "annotations": read_only,
+        },
     ])
 }
 
@@ -509,13 +695,23 @@ mod tests {
     }
 
     #[test]
-    fn tools_are_listed_and_all_read_only() {
+    fn tools_are_listed_and_only_execute_is_destructive() {
         let mut s = Server::new();
         let r = call(&mut s, 1, "tools/list", json!({}));
         let tools = r["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 10);
         for t in tools {
-            assert_eq!(t["annotations"]["readOnlyHint"], true, "{}", t["name"]);
+            let destructive = t["name"] == "execute_action";
+            assert_eq!(
+                t["annotations"]["readOnlyHint"], !destructive,
+                "{}",
+                t["name"]
+            );
+            assert_eq!(
+                t["annotations"]["destructiveHint"], destructive,
+                "{}",
+                t["name"]
+            );
             assert_eq!(t["inputSchema"]["type"], "object");
         }
     }

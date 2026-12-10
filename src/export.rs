@@ -210,7 +210,7 @@ impl JsonSnapshot {
     }
 }
 
-fn build_groups(
+pub fn build_groups(
     procs: &[&ProcessInfo],
     classes: &HashMap<u32, ProcessClass>,
     by: GroupBy,

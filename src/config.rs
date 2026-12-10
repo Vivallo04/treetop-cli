@@ -10,6 +10,42 @@ pub struct Config {
     pub treemap: TreemapConfig,
     pub colors: ColorsConfig,
     pub keybinds: KeybindsConfig,
+    pub agent: AgentConfig,
+}
+
+/// What agents (CLI and MCP) may do. Defaults are restrictive: actions are
+/// off until the user turns them on.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct AgentConfig {
+    /// Allow agents to terminate/kill processes at all.
+    pub allow_actions: bool,
+    /// Signals agents may send: "term" and/or "kill".
+    pub allowed_signals: Vec<String>,
+    /// Executed agent actions allowed in any rolling 60 seconds.
+    pub max_actions_per_minute: u32,
+    /// Require a dry-run confirmation token before executing.
+    pub require_confirmation: bool,
+    /// Lifetime of a confirmation token, in seconds.
+    pub token_ttl_secs: u64,
+    /// Extra process names agents may never touch (case-insensitive).
+    pub protected: Vec<String>,
+    /// Audit log path (JSON lines). Defaults to the user state directory.
+    pub audit_log: Option<PathBuf>,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            allow_actions: false,
+            allowed_signals: vec!["term".to_string()],
+            max_actions_per_minute: 5,
+            require_confirmation: true,
+            token_ttl_secs: 120,
+            protected: Vec::new(),
+            audit_log: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,6 +132,7 @@ pub struct KeybindsConfig {
     pub cycle_sort: String,
     pub refresh: String,
     pub toggle_group: String,
+    pub toggle_activity: String,
 }
 
 impl Default for KeybindsConfig {
@@ -114,6 +151,7 @@ impl Default for KeybindsConfig {
             cycle_sort: "s".to_string(),
             refresh: "r".to_string(),
             toggle_group: "g".to_string(),
+            toggle_activity: "a".to_string(),
         }
     }
 }

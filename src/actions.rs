@@ -1,0 +1,907 @@
+//! Safe process actions for agents: plan → confirm → execute → audit.
+//!
+//! 1. [`plan`] resolves the targets (optionally the whole subtree), refuses
+//!    protected processes, estimates memory freed and issues a short-lived
+//!    confirmation token. Planning never changes anything.
+//! 2. [`execute`] re-plans, checks the token (same targets, same process
+//!    start times, not expired), the policy and the rate limit, then signals
+//!    each target. A signal the OS refuses is reported, never escalated.
+//! 3. Every plan and execution is appended to a JSON-lines audit log, which
+//!    also backs the rate limit across separate CLI invocations.
+//!
+//! Tokens stop blind or stale execution (a PID reused by another program
+//! fails the start-time check). They are a guard against mistakes, not a
+//! security boundary against a process that can already read the user's
+//! files.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use sysinfo::{Pid, Signal, System};
+
+use crate::config::AgentConfig;
+use crate::system::kill::{KillResult, kill_process};
+use crate::system::process::ProcessTree;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionKind {
+    /// Ask the process to exit (SIGTERM; TerminateProcess on Windows).
+    Terminate,
+    /// Force the process to stop (SIGKILL).
+    Kill,
+}
+
+impl ActionKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "term" | "terminate" | "sigterm" => Some(Self::Terminate),
+            "kill" | "sigkill" => Some(Self::Kill),
+            _ => None,
+        }
+    }
+
+    pub fn policy_name(self) -> &'static str {
+        match self {
+            Self::Terminate => "term",
+            Self::Kill => "kill",
+        }
+    }
+
+    fn signal(self) -> Signal {
+        match self {
+            Self::Terminate => Signal::Term,
+            Self::Kill => Signal::Kill,
+        }
+    }
+}
+
+/// Who asked for an action (recorded in the audit log).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Actor {
+    Cli,
+    Mcp,
+    Tui,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct Target {
+    pub pid: u32,
+    pub name: String,
+    pub memory_bytes: u64,
+    #[serde(skip)]
+    pub start_time: u64,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct Blocked {
+    pub pid: u32,
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct ActionPlan {
+    pub action: ActionKind,
+    pub root_pid: u32,
+    pub include_children: bool,
+    /// Processes that would be signalled (children before parents).
+    pub targets: Vec<Target>,
+    /// Processes in scope that will not be touched, and why.
+    pub blocked: Vec<Blocked>,
+    /// Resident memory of the targets: an upper bound on what is freed.
+    pub memory_freed_bytes: u64,
+    /// Whether policy currently allows executing this plan.
+    pub allowed: bool,
+    /// Why execution is not allowed, when `allowed` is false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_error: Option<String>,
+    /// Pass to execute; absent when there is nothing allowed to run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    pub expires_at_unix: u64,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct TargetOutcome {
+    pub pid: u32,
+    pub name: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct ActionResult {
+    pub action: ActionKind,
+    pub root_pid: u32,
+    pub outcomes: Vec<TargetOutcome>,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub memory_freed_bytes: u64,
+}
+
+#[derive(Debug)]
+pub enum ActionError {
+    NotFound(u32),
+    Policy(String),
+    Token(String),
+    RateLimited(String),
+    Protected(String),
+}
+
+impl std::fmt::Display for ActionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(pid) => write!(f, "no process with pid {pid}"),
+            Self::Policy(m) | Self::Token(m) | Self::RateLimited(m) | Self::Protected(m) => {
+                f.write_str(m)
+            }
+        }
+    }
+}
+
+/// Names that are never touched, on any platform (lowercase, without .exe).
+const ALWAYS_PROTECTED: &[&str] = &[
+    "init",
+    "systemd",
+    "launchd",
+    "kernel_task",
+    "windowserver",
+    "loginwindow",
+    "sshd",
+    "dbus-daemon",
+    "system",
+    "system idle process",
+    "registry",
+    "smss",
+    "csrss",
+    "wininit",
+    "winlogon",
+    "services",
+    "lsass",
+    "svchost",
+    "dwm",
+];
+
+/// Everything needed to decide what is protected.
+pub struct Guard<'a> {
+    pub tree: &'a ProcessTree,
+    pub policy: &'a AgentConfig,
+    /// The caller's own process (treetop) — it and its ancestors (the agent
+    /// and the session that launched it) are protected.
+    pub self_pid: u32,
+}
+
+impl Guard<'_> {
+    fn protected_ancestry(&self) -> HashSet<u32> {
+        let mut set = HashSet::new();
+        let mut pid = self.self_pid;
+        for _ in 0..128 {
+            if !set.insert(pid) {
+                break;
+            }
+            match self.tree.processes.get(&pid) {
+                Some(p) if p.ppid != pid && self.tree.processes.contains_key(&p.ppid) => {
+                    pid = p.ppid
+                }
+                _ => break,
+            }
+        }
+        set
+    }
+
+    /// Why `pid` must not be touched, if it must not.
+    pub fn protection_reason(&self, pid: u32, ancestry: &HashSet<u32>) -> Option<String> {
+        let p = self.tree.processes.get(&pid)?;
+        let lower = p.name.to_lowercase();
+        let name = lower.strip_suffix(".exe").unwrap_or(&lower);
+        if pid <= 4 || p.ppid == 0 {
+            return Some("system root process".into());
+        }
+        if ancestry.contains(&pid) {
+            return Some(if pid == self.self_pid {
+                "treetop itself".into()
+            } else {
+                "ancestor of the caller (the agent or its session)".into()
+            });
+        }
+        if ALWAYS_PROTECTED.contains(&name) {
+            return Some(format!("protected system process ({})", p.name));
+        }
+        if self
+            .policy
+            .protected
+            .iter()
+            .any(|n| n.to_lowercase() == name || n.to_lowercase() == lower)
+        {
+            return Some(format!("protected by config ({})", p.name));
+        }
+        None
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// "12s ago", "3m ago", "2h ago", "4d ago".
+pub fn ago(ts_unix: u64) -> String {
+    let s = now_unix().saturating_sub(ts_unix);
+    match s {
+        0..60 => format!("{s}s ago"),
+        60..3600 => format!("{}m ago", s / 60),
+        3600..86400 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86400),
+    }
+}
+
+/// Build a plan. Never changes anything.
+pub fn plan(
+    guard: &Guard,
+    sys: &System,
+    root_pid: u32,
+    action: ActionKind,
+    include_children: bool,
+    secret: &[u8],
+) -> Result<ActionPlan, ActionError> {
+    let tree = guard.tree;
+    if !tree.processes.contains_key(&root_pid) {
+        return Err(ActionError::NotFound(root_pid));
+    }
+    let ancestry = guard.protected_ancestry();
+
+    // Scope: the root, plus descendants (post-order: children first, so a
+    // parent cannot respawn them before they are signalled).
+    let mut scope = Vec::new();
+    if include_children {
+        let mut stack = vec![(root_pid, false)];
+        let mut seen = HashSet::new();
+        while let Some((pid, expanded)) = stack.pop() {
+            if expanded {
+                scope.push(pid);
+                continue;
+            }
+            if !seen.insert(pid) {
+                continue;
+            }
+            stack.push((pid, true));
+            if let Some(p) = tree.processes.get(&pid) {
+                for &c in &p.children {
+                    stack.push((c, false));
+                }
+            }
+        }
+    } else {
+        scope.push(root_pid);
+    }
+
+    let mut targets = Vec::new();
+    let mut blocked = Vec::new();
+    for pid in scope {
+        let Some(p) = tree.processes.get(&pid) else {
+            continue;
+        };
+        if let Some(reason) = guard.protection_reason(pid, &ancestry) {
+            blocked.push(Blocked {
+                pid,
+                name: p.name.clone(),
+                reason,
+            });
+            continue;
+        }
+        let start_time = sys
+            .process(Pid::from_u32(pid))
+            .map(|sp| sp.start_time())
+            .unwrap_or(0);
+        targets.push(Target {
+            pid,
+            name: p.name.clone(),
+            memory_bytes: p.memory_bytes,
+            start_time,
+        });
+    }
+
+    // A protected root is never acted on, even if children are allowed.
+    if blocked.iter().any(|b| b.pid == root_pid) {
+        let reason = blocked
+            .iter()
+            .find(|b| b.pid == root_pid)
+            .map(|b| b.reason.clone())
+            .unwrap_or_default();
+        return Err(ActionError::Protected(format!(
+            "pid {root_pid} is protected: {reason}"
+        )));
+    }
+
+    let policy_error = policy_check(guard.policy, action);
+    let expires_at_unix = now_unix() + guard.policy.token_ttl_secs;
+    let token = (!targets.is_empty()).then(|| {
+        make_token(
+            secret,
+            action,
+            root_pid,
+            include_children,
+            &targets,
+            expires_at_unix,
+        )
+    });
+    Ok(ActionPlan {
+        action,
+        root_pid,
+        include_children,
+        memory_freed_bytes: targets.iter().map(|t| t.memory_bytes).sum(),
+        targets,
+        blocked,
+        allowed: policy_error.is_none(),
+        policy_error,
+        token,
+        expires_at_unix,
+    })
+}
+
+fn policy_check(policy: &AgentConfig, action: ActionKind) -> Option<String> {
+    if !policy.allow_actions {
+        return Some(
+            "agent actions are disabled; set `allow_actions = true` under [agent] in the treetop config"
+                .into(),
+        );
+    }
+    if !policy
+        .allowed_signals
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(action.policy_name()))
+    {
+        return Some(format!(
+            "`{}` is not in [agent] allowed_signals",
+            action.policy_name()
+        ));
+    }
+    None
+}
+
+fn make_token(
+    secret: &[u8],
+    action: ActionKind,
+    root: u32,
+    children: bool,
+    targets: &[Target],
+    expires: u64,
+) -> String {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    secret.hash(&mut h);
+    action.hash(&mut h);
+    root.hash(&mut h);
+    children.hash(&mut h);
+    expires.hash(&mut h);
+    let mut sorted: Vec<(u32, u64)> = targets.iter().map(|t| (t.pid, t.start_time)).collect();
+    sorted.sort_unstable();
+    sorted.hash(&mut h);
+    format!("tt-{expires}-{:016x}", h.finish())
+}
+
+/// Parse `tt-<expires>-<hash>`, returning the expiry.
+fn token_expiry(token: &str) -> Option<u64> {
+    let rest = token.strip_prefix("tt-")?;
+    let (exp, hash) = rest.split_once('-')?;
+    (hash.len() == 16).then_some(())?;
+    exp.parse().ok()
+}
+
+/// Execute a previously planned action.
+#[allow(clippy::too_many_arguments)]
+pub fn execute(
+    guard: &Guard,
+    sys: &System,
+    root_pid: u32,
+    action: ActionKind,
+    include_children: bool,
+    token: Option<&str>,
+    secret: &[u8],
+    audit: &AuditLog,
+    actor: Actor,
+) -> Result<ActionResult, ActionError> {
+    if let Some(err) = policy_check(guard.policy, action) {
+        return Err(ActionError::Policy(err));
+    }
+    let recent = audit.executed_since(now_unix().saturating_sub(60));
+    if recent >= guard.policy.max_actions_per_minute as usize {
+        return Err(ActionError::RateLimited(format!(
+            "rate limit: {recent} agent actions in the last minute (max_actions_per_minute = {})",
+            guard.policy.max_actions_per_minute
+        )));
+    }
+
+    // Re-plan against the live system: targets must be exactly what was
+    // confirmed, including each process's start time (no PID reuse).
+    let fresh = plan(guard, sys, root_pid, action, include_children, secret)?;
+    if guard.policy.require_confirmation {
+        let token = token.ok_or_else(|| {
+            ActionError::Token("a confirmation token from a dry run is required".into())
+        })?;
+        let expires = token_expiry(token)
+            .ok_or_else(|| ActionError::Token("malformed confirmation token".into()))?;
+        if expires < now_unix() {
+            return Err(ActionError::Token(
+                "confirmation token expired; plan again".into(),
+            ));
+        }
+        let expected = make_token(
+            secret,
+            action,
+            root_pid,
+            include_children,
+            &fresh.targets,
+            expires,
+        );
+        if expected != token {
+            return Err(ActionError::Token(
+                "confirmation token does not match the current targets (a process exited, \
+                 started or was replaced); plan again"
+                    .into(),
+            ));
+        }
+    }
+    if fresh.targets.is_empty() {
+        return Err(ActionError::Protected(
+            "nothing to do: every process in scope is protected".into(),
+        ));
+    }
+
+    let mut outcomes = Vec::new();
+    let mut freed = 0;
+    for t in &fresh.targets {
+        let (ok, message) = match kill_process(sys, t.pid, action.signal()) {
+            KillResult::Success(pid, sig) => (true, format!("sent {sig} to {pid}")),
+            KillResult::Failed(e) => (false, e),
+            KillResult::NotFound(pid) => (false, format!("pid {pid} already exited")),
+        };
+        if ok {
+            freed += t.memory_bytes;
+        }
+        outcomes.push(TargetOutcome {
+            pid: t.pid,
+            name: t.name.clone(),
+            ok,
+            message,
+        });
+    }
+    let succeeded = outcomes.iter().filter(|o| o.ok).count();
+    let result = ActionResult {
+        action,
+        root_pid,
+        failed: outcomes.len() - succeeded,
+        succeeded,
+        outcomes,
+        memory_freed_bytes: freed,
+    };
+    audit.append(&AuditEntry::executed(actor, &fresh, &result));
+    Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// Audit log
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct AuditEntry {
+    pub ts_unix: u64,
+    pub actor: Actor,
+    /// "planned" (dry run) or "executed".
+    pub event: String,
+    pub action: ActionKind,
+    pub root_pid: u32,
+    pub root_name: String,
+    pub targets: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub memory_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix: Option<u64>,
+}
+
+impl AuditEntry {
+    pub fn planned(actor: Actor, plan: &ActionPlan, root_name: &str) -> Self {
+        Self {
+            ts_unix: now_unix(),
+            actor,
+            event: "planned".into(),
+            action: plan.action,
+            root_pid: plan.root_pid,
+            root_name: root_name.into(),
+            targets: plan.targets.len(),
+            succeeded: 0,
+            failed: 0,
+            memory_bytes: plan.memory_freed_bytes,
+            expires_at_unix: Some(plan.expires_at_unix),
+        }
+    }
+
+    fn executed(actor: Actor, plan: &ActionPlan, result: &ActionResult) -> Self {
+        let root_name = plan
+            .targets
+            .iter()
+            .find(|t| t.pid == plan.root_pid)
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+        Self {
+            ts_unix: now_unix(),
+            actor,
+            event: "executed".into(),
+            action: result.action,
+            root_pid: result.root_pid,
+            root_name,
+            targets: result.outcomes.len(),
+            succeeded: result.succeeded,
+            failed: result.failed,
+            memory_bytes: result.memory_freed_bytes,
+            expires_at_unix: None,
+        }
+    }
+
+    /// A direct (non-agent) action from the TUI.
+    pub fn tui_kill(action: ActionKind, pid: u32, name: &str, mem: u64, ok: bool) -> Self {
+        Self {
+            ts_unix: now_unix(),
+            actor: Actor::Tui,
+            event: "executed".into(),
+            action,
+            root_pid: pid,
+            root_name: name.into(),
+            targets: 1,
+            succeeded: ok as usize,
+            failed: (!ok) as usize,
+            memory_bytes: if ok { mem } else { 0 },
+            expires_at_unix: None,
+        }
+    }
+}
+
+pub struct AuditLog {
+    pub path: PathBuf,
+}
+
+impl AuditLog {
+    pub fn from_policy(policy: &AgentConfig) -> Self {
+        Self {
+            path: policy
+                .audit_log
+                .clone()
+                .unwrap_or_else(default_state_dir_file),
+        }
+    }
+
+    pub fn append(&self, entry: &AuditEntry) {
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            && let Ok(line) = serde_json::to_string(entry)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    /// Most recent entries, newest last.
+    pub fn tail(&self, limit: usize) -> Vec<AuditEntry> {
+        let Ok(f) = std::fs::File::open(&self.path) else {
+            return Vec::new();
+        };
+        let all: Vec<AuditEntry> = std::io::BufReader::new(f)
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|l| serde_json::from_str(&l).ok())
+            .collect();
+        let skip = all.len().saturating_sub(limit);
+        all.into_iter().skip(skip).collect()
+    }
+
+    /// Agent (non-TUI) actions executed at or after `since`.
+    pub fn executed_since(&self, since: u64) -> usize {
+        self.tail(1000)
+            .iter()
+            .filter(|e| e.event == "executed" && e.actor != Actor::Tui && e.ts_unix >= since)
+            .count()
+    }
+}
+
+fn state_dir() -> PathBuf {
+    dirs::state_dir()
+        .or_else(dirs::data_local_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("treetop")
+}
+
+fn default_state_dir_file() -> PathBuf {
+    state_dir().join("audit.jsonl")
+}
+
+/// Per-user random secret mixed into tokens (created on first use, 0600).
+pub fn load_or_create_secret() -> Vec<u8> {
+    let path = state_dir().join("token.key");
+    if let Ok(bytes) = std::fs::read(&path)
+        && bytes.len() >= 16
+    {
+        return bytes;
+    }
+    // RandomState carries per-process random keys: unpredictable without a
+    // crypto dependency (tokens are a mistake guard, not a security boundary).
+    use std::hash::BuildHasher;
+    let secret: Vec<u8> = (0u8..4)
+        .flat_map(|i| {
+            std::collections::hash_map::RandomState::new()
+                .hash_one((i, now_unix(), std::process::id()))
+                .to_le_bytes()
+        })
+        .collect();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, &secret);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    secret
+}
+
+/// Recent dry runs whose tokens have not expired (shown in the TUI).
+pub fn pending_plans(entries: &[AuditEntry]) -> Vec<&AuditEntry> {
+    let now = now_unix();
+    let executed: HashMap<u32, u64> = entries
+        .iter()
+        .filter(|e| e.event == "executed")
+        .map(|e| (e.root_pid, e.ts_unix))
+        .collect();
+    entries
+        .iter()
+        .filter(|e| {
+            e.event == "planned"
+                && e.expires_at_unix.is_some_and(|x| x >= now)
+                && executed.get(&e.root_pid).is_none_or(|ts| *ts < e.ts_unix)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::process::{ProcessInfo, ProcessState, build_process_tree_from_flat};
+
+    fn p(pid: u32, ppid: u32, name: &str, mem: u64) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            ppid,
+            name: name.into(),
+            command: String::new(),
+            memory_bytes: mem,
+            cpu_percent: 0.0,
+            user_id: None,
+            group_id: None,
+            status: ProcessState::Running,
+            children: vec![],
+            group_name: None,
+            priority: None,
+            io_stats: None,
+        }
+    }
+
+    fn tree() -> ProcessTree {
+        build_process_tree_from_flat(vec![
+            p(1, 0, "init", 1),
+            p(100, 1, "sshd", 5),
+            p(200, 1, "agent-shell", 10),
+            p(201, 200, "treetop", 10),
+            p(300, 1, "chrome", 300),
+            p(301, 300, "chrome", 100),
+            p(302, 301, "chrome", 50),
+            p(400, 1, "postgres", 80),
+        ])
+    }
+
+    fn allow_all() -> AgentConfig {
+        AgentConfig {
+            allow_actions: true,
+            allowed_signals: vec!["term".into(), "kill".into()],
+            protected: vec!["postgres".into()],
+            ..Default::default()
+        }
+    }
+
+    fn guard<'a>(t: &'a ProcessTree, pol: &'a AgentConfig) -> Guard<'a> {
+        Guard {
+            tree: t,
+            policy: pol,
+            self_pid: 201,
+        }
+    }
+
+    #[test]
+    fn plan_includes_children_first_and_sums_memory() {
+        let t = tree();
+        let pol = allow_all();
+        let sys = System::new();
+        let plan = plan(
+            &guard(&t, &pol),
+            &sys,
+            300,
+            ActionKind::Terminate,
+            true,
+            b"k",
+        )
+        .unwrap();
+        let pids: Vec<u32> = plan.targets.iter().map(|x| x.pid).collect();
+        assert_eq!(pids, vec![302, 301, 300]);
+        assert_eq!(plan.memory_freed_bytes, 450);
+        assert!(plan.allowed);
+        assert!(plan.token.as_deref().unwrap().starts_with("tt-"));
+    }
+
+    #[test]
+    fn protected_processes_are_refused() {
+        let t = tree();
+        let pol = allow_all();
+        let sys = System::new();
+        let g = guard(&t, &pol);
+        for (pid, needle) in [
+            (1, "system root"),
+            (100, "protected system process"),
+            (200, "ancestor of the caller"),
+            (201, "treetop itself"),
+            (400, "protected by config"),
+        ] {
+            match plan(&g, &sys, pid, ActionKind::Kill, false, b"k") {
+                Err(ActionError::Protected(m)) => assert!(m.contains(needle), "{pid}: {m}"),
+                other => panic!("{pid} should be protected, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn default_policy_plans_but_does_not_allow() {
+        let t = tree();
+        let pol = AgentConfig::default();
+        let sys = System::new();
+        let plan = plan(
+            &guard(&t, &pol),
+            &sys,
+            300,
+            ActionKind::Terminate,
+            false,
+            b"k",
+        )
+        .unwrap();
+        assert!(!plan.allowed);
+        assert!(plan.policy_error.unwrap().contains("allow_actions"));
+    }
+
+    #[test]
+    fn kill_needs_explicit_signal_permission() {
+        let t = tree();
+        let pol = AgentConfig {
+            allow_actions: true,
+            ..Default::default()
+        };
+        let sys = System::new();
+        let plan = plan(&guard(&t, &pol), &sys, 300, ActionKind::Kill, false, b"k").unwrap();
+        assert!(!plan.allowed);
+        assert!(plan.policy_error.unwrap().contains("allowed_signals"));
+    }
+
+    #[test]
+    fn token_binds_targets_and_secret() {
+        let targets = vec![Target {
+            pid: 5,
+            name: "x".into(),
+            memory_bytes: 1,
+            start_time: 100,
+        }];
+        let a = make_token(b"k", ActionKind::Terminate, 5, false, &targets, 99);
+        let b = make_token(b"other", ActionKind::Terminate, 5, false, &targets, 99);
+        let mut reused = targets.clone();
+        reused[0].start_time = 200; // same pid, different process
+        let c = make_token(b"k", ActionKind::Terminate, 5, false, &reused, 99);
+        let d = make_token(b"k", ActionKind::Kill, 5, false, &targets, 99);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+        assert_eq!(token_expiry(&a), Some(99));
+        assert_eq!(token_expiry("nope"), None);
+    }
+
+    #[test]
+    fn execute_refuses_without_valid_token_and_audit_counts_rate() {
+        let dir = std::env::temp_dir().join(format!("treetop-audit-{}", std::process::id()));
+        let audit = AuditLog {
+            path: dir.join("audit.jsonl"),
+        };
+        let t = tree();
+        let pol = allow_all();
+        let sys = System::new();
+        let g = guard(&t, &pol);
+        let err = execute(
+            &g,
+            &sys,
+            300,
+            ActionKind::Terminate,
+            false,
+            None,
+            b"k",
+            &audit,
+            Actor::Cli,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ActionError::Token(_)), "{err}");
+        let err = execute(
+            &g,
+            &sys,
+            300,
+            ActionKind::Terminate,
+            false,
+            Some("tt-1-0000000000000000"),
+            b"k",
+            &audit,
+            Actor::Cli,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("expired"), "{err}");
+
+        // Rate limit is read from the audit log.
+        let limited = AgentConfig {
+            max_actions_per_minute: 0,
+            ..allow_all()
+        };
+        let g2 = guard(&t, &limited);
+        let err = execute(
+            &g2,
+            &sys,
+            300,
+            ActionKind::Terminate,
+            false,
+            None,
+            b"k",
+            &audit,
+            Actor::Cli,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ActionError::RateLimited(_)), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn audit_round_trip_and_pending() {
+        let dir = std::env::temp_dir().join(format!("treetop-audit2-{}", std::process::id()));
+        let audit = AuditLog {
+            path: dir.join("audit.jsonl"),
+        };
+        let t = tree();
+        let pol = allow_all();
+        let sys = System::new();
+        let plan = plan(
+            &guard(&t, &pol),
+            &sys,
+            300,
+            ActionKind::Terminate,
+            false,
+            b"k",
+        )
+        .unwrap();
+        audit.append(&AuditEntry::planned(Actor::Mcp, &plan, "chrome"));
+        let entries = audit.tail(10);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(pending_plans(&entries).len(), 1);
+        assert_eq!(audit.executed_since(0), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
