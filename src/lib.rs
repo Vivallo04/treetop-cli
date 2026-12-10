@@ -1,9 +1,12 @@
 pub mod action;
+pub mod actions;
 pub mod app;
 pub mod config;
+pub mod diagnose;
 pub mod event;
 pub mod export;
 pub mod format;
 pub mod system;
 pub mod treemap;
 pub mod ui;
+pub mod wait;

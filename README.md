@@ -103,13 +103,38 @@ The document has a `schema_version` (currently `1`); it changes only on breaking
 
 ### MCP server
 
-`treetop mcp` runs a read-only [Model Context Protocol](https://modelcontextprotocol.io) server over stdio with six tools (`system_overview`, `top_processes`, `list_groups`, `find_processes`, `process_detail`, `process_tree`). For example, in Claude Code:
+`treetop mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio. Inspection tools are read-only (`system_overview`, `top_processes`, `list_groups`, `find_processes`, `process_detail`, `process_tree`, `diagnose`, `recent_actions`); `plan_action` and `execute_action` stop processes only through a dry run and confirmation token, and only if you enable agent actions (see below). For example, in Claude Code:
 
 ```bash
 claude mcp add treetop -- treetop mcp
 ```
 
 Setup for Codex, Cursor, Gemini CLI and Claude Desktop, and how grouping works, is in [docs/AGENTS.md](docs/AGENTS.md).
+
+### Diagnose, wait and safe actions
+
+```bash
+treetop diagnose                          # findings with severity and a next step
+treetop diagnose --fail-on warning        # exit 1 if anything is warning or worse
+treetop wait --until 'mem<70%' --timeout-ms 120000   # exit 0 when met, 124 on timeout
+treetop wait --until gone:4242            # until a process exits
+treetop kill 4242 --tree                  # dry run: targets, memory freed, a token
+treetop kill 4242 --tree --confirm tt-…   # execute (needs allow_actions = true)
+treetop actions                           # audit log of plans and executions
+```
+
+`treetop kill` never acts without a dry run first, never touches system processes or the process tree of whoever called it, and never escalates `term` to `kill`. Agent actions are off until you turn them on:
+
+```toml
+[agent]
+allow_actions = true            # default false: dry runs only
+allowed_signals = ["term"]      # add "kill" to allow force-kill
+max_actions_per_minute = 5
+require_confirmation = true     # executing needs the dry-run token
+token_ttl_secs = 120
+protected = ["postgres", "Docker Desktop"]   # never touched
+# audit_log = "/path/to/audit.jsonl"          # default: user state dir
+```
 
 ## Controls
 
@@ -121,6 +146,7 @@ Default keybinds:
 - `c`: cycle color mode
 - `t`: cycle theme
 - `g`: toggle app view (helpers merged into apps, coding agents with their child processes)
+- `a`: agent activity & health (findings, plans awaiting confirmation, recent actions)
 - `d`: toggle detail panel
 - `s`: cycle sort mode (memory/cpu/name)
 - `Enter` / `Esc`: zoom in / zoom out

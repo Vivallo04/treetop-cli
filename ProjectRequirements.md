@@ -869,14 +869,16 @@ scraping a TUI.
 
 ### v0.4 — "Agents can act, safely"
 Goal: an agent can fix a problem it found, within limits the user set.
-- [ ] Safe actions over CLI and MCP: `kill`, `terminate`, `renice`/priority
-  - [ ] Dry-run first: every action returns what *would* happen (target tree, memory freed) and a short-lived confirmation token; executing needs the token
-  - [ ] Protected processes never touched (PID 1, init/launchd, session leader, sshd, the agent's own process tree, treetop itself) plus user-configured list
-  - [ ] `[agent]` policy in config: `allow_actions`, `allowed_signals`, `max_actions_per_minute`, `require_confirmation`
-  - [ ] Audit log (JSON lines) of every agent-initiated action, viewable in the TUI
-- [ ] `treetop diagnose`: structured findings with severity and evidence — memory pressure, swap thrash, runaway CPU, zombies, likely leaks (sustained growth from history), duplicate dev servers
-- [ ] Conditions and waits: `treetop wait --until 'mem<70%'`, `--exit-when 'pid 1234 gone'`; non-zero exit codes for scripting
-- [ ] TUI shows agent activity: pending confirmations, last actions, findings panel
+- [x] Safe actions over CLI (`treetop kill`) and MCP (`plan_action` / `execute_action`): terminate or force-kill, optionally the whole subtree (children first)
+  - [x] Dry-run first: every action returns what *would* happen (targets, protected processes skipped, memory freed) and a short-lived confirmation token bound to the exact targets and their start times (stops PID reuse); executing needs the token
+  - [x] Protected processes never touched: PID ≤ 4, roots (ppid 0), init/systemd/launchd/sshd and Windows system processes, treetop itself and its ancestors (the agent and its session), plus a user-configured list
+  - [x] `[agent]` policy in config: `allow_actions` (off by default), `allowed_signals` (`term` by default), `max_actions_per_minute`, `require_confirmation`, `token_ttl_secs`, `protected`, `audit_log`
+  - [x] Audit log (JSON lines) of every plan and execution, from agents and from TUI kills; `treetop actions`, MCP `recent_actions`
+  - [x] SIGTERM is never silently escalated to SIGKILL (was the case in v0.2's kill path)
+  - [ ] `renice`/priority — deferred to v0.5 (needs per-platform privilege handling)
+- [x] `treetop diagnose` / MCP `diagnose`: findings with severity, PIDs and a suggested next step — memory and swap pressure, runaway CPU, memory growth (possible leak), zombies, duplicate dev servers, heavy coding-agent trees, dominant apps; `--fail-on` for scripts
+- [x] `treetop wait --until COND` (repeatable): `mem<70%`, `swap`, `cpu`, `gone:PID`, `running:NAME`, `pid-mem:PID<500MB`, `pid-cpu:PID<5%`; exit 0 met, 124 timeout, 2 bad condition
+- [x] TUI agent activity overlay (`a`): policy state, health findings, plans awaiting confirmation, recent actions
 
 ### v0.5 — "Modern workloads"
 Goal: see what actually dominates developer machines today.
@@ -884,6 +886,7 @@ Goal: see what actually dominates developer machines today.
 - [ ] Containers: Docker / Podman / dev containers / cgroup v2 grouping, in TUI, JSON and MCP
 - [ ] Listening ports per process ("what is on :3000?") in detail panel, JSON and MCP `find_port`
 - [ ] Treemap size metric switch: memory, CPU, VRAM, I/O
+- [ ] Safe `renice` / priority action (carried over from v0.4)
 
 ### v1.0 — "Stable & everywhere"
 - [ ] Schema v1 and MCP tool names frozen; compatibility promise documented
