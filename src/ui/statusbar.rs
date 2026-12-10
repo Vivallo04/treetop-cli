@@ -22,7 +22,10 @@ pub fn render(
 
     // Status message takes priority
     if let Some((msg, _)) = status_message {
-        let color = if msg.starts_with("Sent") || msg.starts_with("Killed") {
+        let color = if ["Sent", "Killed", "Size by"]
+            .iter()
+            .any(|p| msg.starts_with(p))
+        {
             theme.status_ok
         } else {
             theme.status_err

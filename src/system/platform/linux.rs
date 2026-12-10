@@ -64,15 +64,38 @@ impl PlatformExtensions for Platform {
     }
 
     fn listening_ports() -> HashMap<u32, Vec<ListenPort>> {
+        // Socket tables are per network namespace: read them once for each
+        // namespace in use (containers have their own), through a member
+        // process's /proc/<pid>/net. Namespaces we cannot inspect are skipped.
+        let mut net_dirs = vec!["/proc/net".to_string()];
+        let mut seen_ns = std::collections::HashSet::new();
+        if let Ok(own) = std::fs::read_link("/proc/self/ns/net") {
+            seen_ns.insert(own);
+        }
+        if let Ok(procs) = std::fs::read_dir("/proc") {
+            for entry in procs.flatten() {
+                let name = entry.file_name();
+                let Some(pid) = name.to_str().filter(|s| s.parse::<u32>().is_ok()) else {
+                    continue;
+                };
+                if let Ok(ns) = std::fs::read_link(entry.path().join("ns/net"))
+                    && seen_ns.insert(ns)
+                {
+                    net_dirs.push(format!("/proc/{pid}/net"));
+                }
+            }
+        }
         let mut by_inode: HashMap<u64, ListenPort> = HashMap::new();
-        for (file, proto) in [
-            ("tcp", Protocol::Tcp),
-            ("tcp6", Protocol::Tcp),
-            ("udp", Protocol::Udp),
-            ("udp6", Protocol::Udp),
-        ] {
-            if let Ok(text) = std::fs::read_to_string(format!("/proc/net/{file}")) {
-                by_inode.extend(ports::parse_proc_net(&text, proto));
+        for dir in &net_dirs {
+            for (file, proto) in [
+                ("tcp", Protocol::Tcp),
+                ("tcp6", Protocol::Tcp),
+                ("udp", Protocol::Udp),
+                ("udp6", Protocol::Udp),
+            ] {
+                if let Ok(text) = std::fs::read_to_string(format!("{dir}/{file}")) {
+                    by_inode.extend(ports::parse_proc_net(&text, proto));
+                }
             }
         }
         let mut out: HashMap<u32, Vec<ListenPort>> = HashMap::new();

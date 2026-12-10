@@ -572,6 +572,24 @@ impl App {
 
         if self.group_view && source_pids.is_none() {
             items = self.group_items(&filter_lower);
+            if self.view == ViewMode::Containers {
+                // The host usually dwarfs every container: cap its tile so
+                // the containers stay visible, keeping its real size in the
+                // label.
+                if let Some(i) = items.iter().position(|it| it.label.starts_with("host")) {
+                    let host = items.remove(i);
+                    let containers: u64 = items.iter().map(|it| it.value).sum();
+                    items.push(TreemapItem {
+                        pid: 0,
+                        label: format!("host: {} (not to scale)", self.metric.format(host.value)),
+                        value: if containers > 0 {
+                            host.value.min(containers)
+                        } else {
+                            host.value
+                        },
+                    });
+                }
+            }
         }
 
         #[cfg(feature = "perf-tracing")]
@@ -584,7 +602,10 @@ impl App {
         let mut other_count = 0usize;
         let mut other_value = 0u64;
 
-        if total_value > 0 && self.group_threshold > 0.0 {
+        // Containers are few and often small next to the host: never fold
+        // them into "Other".
+        let fold = self.view != ViewMode::Containers || source_pids.is_some();
+        if fold && total_value > 0 && self.group_threshold > 0.0 {
             let mut filtered = Vec::with_capacity(items.len());
             for item in items.into_iter() {
                 let ratio = item.value as f64 / total_value as f64;
@@ -619,7 +640,7 @@ impl App {
             SortMode::Name => items.sort_by_key(|a| a.label.to_lowercase()),
         }
 
-        if self.max_visible_procs > 0 && items.len() > self.max_visible_procs {
+        if fold && self.max_visible_procs > 0 && items.len() > self.max_visible_procs {
             let small_items = items.split_off(self.max_visible_procs);
             other_count += small_items.len();
             other_value += small_items.iter().map(|i| i.value).sum::<u64>();

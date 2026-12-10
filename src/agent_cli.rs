@@ -92,11 +92,17 @@ pub fn run_action(config: &Config, args: ActionArgs) -> Result<i32> {
         } else {
             format!(", freeing up to {}", mb(plan.memory_freed_bytes))
         };
-        println!(
-            "DRY RUN: would {} {} process(es){freeing}",
-            action.describe(),
-            plan.targets.len(),
-        );
+        let what = match action {
+            ActionKind::Renice(n) => {
+                format!("renice {} process(es) to nice {n}", plan.targets.len())
+            }
+            _ => format!(
+                "{} {} process(es){freeing}",
+                action.describe(),
+                plan.targets.len()
+            ),
+        };
+        println!("DRY RUN: would {what}");
         for t in &plan.targets {
             let extra = match (&t.nice, &t.container) {
                 (Some(n), _) if matches!(action, ActionKind::Renice(_)) => format!("  nice {n}"),
@@ -120,14 +126,15 @@ pub fn run_action(config: &Config, args: ActionArgs) -> Result<i32> {
             (Some(err), _) => println!("\nNot allowed: {err}"),
             (None, Some(tok)) => {
                 let tree = if args.tree { " --tree" } else { "" };
+                let pid = args.pid;
                 let cmd = match action {
-                    ActionKind::Terminate => "kill".to_string(),
-                    ActionKind::Kill => "kill --signal kill".to_string(),
-                    ActionKind::Renice(n) => format!("renice --nice {n}"),
+                    ActionKind::Terminate => format!("kill {pid}"),
+                    ActionKind::Kill => format!("kill {pid} --signal kill"),
+                    ActionKind::Renice(n) => format!("renice {pid} --nice {n}"),
                 };
                 println!(
-                    "\nTo execute within {}s:\n  treetop {cmd} {}{tree} --confirm {tok}",
-                    config.agent.token_ttl_secs, args.pid
+                    "\nTo execute within {}s:\n  treetop {cmd}{tree} --confirm {tok}",
+                    config.agent.token_ttl_secs
                 );
             }
             (None, None) => println!("\nNothing to do."),
@@ -336,7 +343,7 @@ pub fn ports(port: Option<u16>, as_json: bool) -> Result<i32> {
         return Ok(code);
     }
     println!(
-        "{:>6}  {:<5} {:<16} {:>7}  {:<20} {:<16} {:>9}",
+        "{:>6}  {:<5} {:<16} {:>7}  {:<16} {:<24} {:>9}",
         "port", "proto", "address", "pid", "name", "app / role", "memory"
     );
     for r in &rows {
@@ -358,12 +365,12 @@ pub fn ports(port: Option<u16>, as_json: bool) -> Result<i32> {
             what = format!("{what} [{}]", c.label());
         }
         println!(
-            "{:>6}  {:<5} {:<16} {:>7}  {:<20} {:<16} {:>9}",
+            "{:>6}  {:<5} {:<16} {:>7}  {:<16} {:<24} {:>9}",
             r.port,
             proto,
             r.address,
             r.pid,
-            r.name.chars().take(20).collect::<String>(),
+            r.name.chars().take(16).collect::<String>(),
             what,
             mb(r.memory_bytes)
         );

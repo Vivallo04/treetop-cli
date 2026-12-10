@@ -407,17 +407,17 @@ fn sort_processes(procs: &mut [&ProcessInfo], sort: ExportSort) {
                 .then_with(|| a.pid.cmp(&b.pid))
         }),
         ExportSort::Io => procs.sort_by(|a, b| {
+            // Option order puts unknown (None) after every known value.
             b.extras
                 .io_rate_bytes
-                .unwrap_or(0)
-                .cmp(&a.extras.io_rate_bytes.unwrap_or(0))
+                .cmp(&a.extras.io_rate_bytes)
                 .then_with(|| a.pid.cmp(&b.pid))
         }),
         ExportSort::Gpu => procs.sort_by(|a, b| {
+            // Option order puts unknown (None) after every known value.
             b.extras
                 .gpu_memory_bytes
-                .unwrap_or(0)
-                .cmp(&a.extras.gpu_memory_bytes.unwrap_or(0))
+                .cmp(&a.extras.gpu_memory_bytes)
                 .then_with(|| a.pid.cmp(&b.pid))
         }),
     }

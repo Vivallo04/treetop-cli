@@ -153,7 +153,9 @@ impl<'a> Widget for TreemapWidget<'a> {
                 }
 
                 let value_y = label_y + 1;
-                if value_y < term_rect.y + term_rect.height && label_max_w >= 8 {
+                // Synthetic tiles (pid 0: Other, capped host) carry their
+                // real total in the label; their area is not to scale.
+                if trect.pid != 0 && value_y < term_rect.y + term_rect.height && label_max_w >= 8 {
                     let value_str = self.metric.format(trect.value);
                     let value = truncate_unicode(&value_str, label_max_w as usize);
                     let style = Style::default().fg(fg_color).bg(bg_color);
