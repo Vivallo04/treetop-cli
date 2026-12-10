@@ -623,34 +623,62 @@ fn default_state_dir_file() -> PathBuf {
     state_dir().join("audit.jsonl")
 }
 
-/// Per-user random secret mixed into tokens (created on first use, 0600).
+/// Per-user random secret mixed into tokens (created on first use, 0600),
+/// in the state directory, or the temp directory if that is not writable.
 pub fn load_or_create_secret() -> Vec<u8> {
-    let path = state_dir().join("token.key");
-    if let Ok(bytes) = std::fs::read(&path)
-        && bytes.len() >= 16
-    {
-        return bytes;
-    }
+    load_or_create_secret_at(&state_dir().join("token.key"))
+        .or_else(|| {
+            load_or_create_secret_at(&std::env::temp_dir().join("treetop").join("token.key"))
+        })
+        // Nowhere writable: tokens then only verify within one process
+        // (e.g. one MCP session).
+        .unwrap_or_else(new_secret)
+}
+
+fn new_secret() -> Vec<u8> {
     // RandomState carries per-process random keys: unpredictable without a
     // crypto dependency (tokens are a mistake guard, not a security boundary).
     use std::hash::BuildHasher;
-    let secret: Vec<u8> = (0u8..4)
+    (0u8..4)
         .flat_map(|i| {
             std::collections::hash_map::RandomState::new()
                 .hash_one((i, now_unix(), std::process::id()))
                 .to_le_bytes()
         })
-        .collect();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        .collect()
+}
+
+/// Read the secret at `path`, creating it on first use. Creation is
+/// atomic: the secret is written to a private temp file and hard-linked
+/// into place, which fails if another process got there first; everyone
+/// then uses the file on disk. (Writing the file directly let concurrent
+/// first runs overwrite each other, so a plan and its execution could use
+/// different secrets.)
+fn load_or_create_secret_at(path: &std::path::Path) -> Option<Vec<u8>> {
+    let read = || std::fs::read(path).ok().filter(|bytes| bytes.len() >= 16);
+    if let Some(bytes) = read() {
+        return Some(bytes);
     }
-    let _ = std::fs::write(&path, &secret);
+    let dir = path.parent()?;
+    std::fs::create_dir_all(dir).ok()?;
+    let tmp = dir.join(format!(
+        ".token.key.{}.{:x}",
+        std::process::id(),
+        u64::from_le_bytes(new_secret()[..8].try_into().ok()?)
+    ));
+    std::fs::write(&tmp, new_secret()).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
-    secret
+    let linked = std::fs::hard_link(&tmp, path);
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => read(),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read(),
+        Err(_) => None,
+    }
 }
 
 /// Recent dry runs whose tokens have not expired (shown in the TUI).
@@ -874,6 +902,39 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, ActionError::RateLimited(_)), "{err}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_first_use_agrees_on_one_secret() {
+        for round in 0..20 {
+            let dir =
+                std::env::temp_dir().join(format!("treetop-secret-{}-{round}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let path = dir.join("token.key");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+            let handles: Vec<_> = (0..16)
+                .map(|_| {
+                    let (path, barrier) = (path.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        load_or_create_secret_at(&path).unwrap()
+                    })
+                })
+                .collect();
+            let secrets: HashSet<Vec<u8>> =
+                handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let on_disk = std::fs::read(&path).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(
+                secrets.len(),
+                1,
+                "round {round}: callers got different secrets"
+            );
+            assert!(
+                secrets.contains(&on_disk),
+                "round {round}: file differs from what callers use"
+            );
+        }
     }
 
     #[test]
