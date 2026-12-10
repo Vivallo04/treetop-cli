@@ -13,6 +13,8 @@
 - Size tiles by memory, CPU, disk I/O or GPU memory (`m`)
 - App, coding-agent and container views (`g`)
 - Listening ports per process (`treetop ports`, "what is on :3000?")
+- Approve or deny coding-agent actions from the TUI with one key (`approval = "tui"`)
+- Per-agent accounting: memory now and at peak, CPU time and ports for each coding agent's process tree (`treetop agents`)
 - GPU memory per process (NVIDIA on Linux/Windows, AMD/Intel on Linux) and local LLM runtimes (ollama, llama.cpp, vLLM, LM Studio…)
 - Filtering, zoom in/out, and process detail panel
 - Multiple color modes (name, memory, cpu, user, group, mono)
@@ -122,7 +124,7 @@ Container names come from the Docker or Podman socket when it is reachable; othe
 
 ### MCP server
 
-`treetop mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio. Inspection tools are read-only (`system_overview`, `top_processes`, `list_groups`, `find_processes`, `process_detail`, `process_tree`, `find_port`, `diagnose`, `recent_actions`); `plan_action` and `execute_action` stop or renice processes only through a dry run and confirmation token, and only if you enable agent actions (see below). For example, in Claude Code:
+`treetop mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio. Inspection tools are read-only (`system_overview`, `top_processes`, `list_groups`, `find_processes`, `process_detail`, `process_tree`, `find_port`, `agent_usage`, `diagnose`, `recent_actions`, `await_approval`); `plan_action` and `execute_action` stop or renice processes only through a dry run and confirmation token, and only if you enable agent actions (see below). For example, in Claude Code:
 
 ```bash
 claude mcp add treetop -- treetop mcp
@@ -141,9 +143,10 @@ treetop kill 4242 --tree                  # dry run: targets, memory freed, a to
 treetop kill 4242 --tree --confirm tt-…   # execute (needs allow_actions = true)
 treetop renice 4242 --nice 10             # dry run: lower a build's priority instead of killing it
 treetop actions                           # audit log of plans and executions
+treetop agents                            # each coding agent's processes, memory, peak, CPU time
 ```
 
-`diagnose` also reports duplicate dev servers with their ports, containers using a lot of memory (with the `docker stop` to use instead of killing processes), and local LLM runtimes holding a model in memory while idle.
+`diagnose` also reports coding agents keeping 1.5+ cores busy (suggesting a renice), duplicate dev servers with their ports, containers using a lot of memory (with the `docker stop` to use instead of killing processes), and local LLM runtimes holding a model in memory while idle.
 
 `treetop kill` never acts without a dry run first, never touches system processes or the process tree of whoever called it, and never escalates `term` to `kill`. Agent actions are off until you turn them on:
 
@@ -157,7 +160,15 @@ require_confirmation = true     # executing needs the dry-run token
 token_ttl_secs = 120
 protected = ["postgres", "Docker Desktop"]   # never touched
 # audit_log = "/path/to/audit.jsonl"          # default: user state dir
+approval = "token"              # "tui": every agent execution waits for you in the TUI
+approval_ttl_secs = 600         # how long a request can wait for you (tui mode)
 ```
+
+#### Approving agent actions in the TUI
+
+With `approval = "tui"`, an agent that executes a plan gets `awaiting_approval` back (exit code 3 on the CLI) instead of acting. The TUI status bar shows `⚠ 1 approval`; press `a` to see the request (who asked, what, how much memory, which container, when it expires), then `y` to approve or `n` to deny. The agent waits with `treetop wait --until approved:<id>` or the MCP tool `await_approval`, then executes. Execution re-checks everything (start times, policy, protected processes) just as in token mode.
+
+There is deliberately no command-line approve: an agent with a shell could approve itself. Like the token, approval guards against mistakes, not against a hostile program running as you.
 
 ## Controls
 
@@ -166,11 +177,12 @@ Default keybinds:
 - `q`: quit
 - `/`: filter mode
 - `k` / `K`: kill / force kill selected process
+- `n`: lower the selected process's priority (nice +5, up to 19)
 - `c`: cycle color mode
 - `t`: cycle theme
 - `g`: cycle view: processes, apps (helpers merged into apps, coding agents with their child processes), containers (when any are running)
 - `m`: cycle what tile size means: memory, CPU, disk I/O, GPU memory (when reported)
-- `a`: agent activity & health (findings, plans awaiting confirmation, recent actions)
+- `a`: agent activity & health: agent requests awaiting your approval (`y` / `n`, `↑↓` to select), findings, coding agents, plans awaiting confirmation, recent actions
 - `d`: toggle detail panel
 - `s`: cycle sort mode (memory/cpu/name)
 - `Enter` / `Esc`: zoom in / zoom out
@@ -212,6 +224,7 @@ quit = "q"
 filter = "/"
 kill = "k"
 force_kill = "K"
+renice = "n"
 cycle_color = "c"
 cycle_theme = "t"
 toggle_detail = "d"

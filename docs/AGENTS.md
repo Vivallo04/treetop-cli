@@ -57,10 +57,12 @@ If `treetop` is not on the agent's `PATH`, use the absolute path to the binary.
 | `process_detail` | One process: stats, app, role, owning agent, ancestors and children. |
 | `process_tree` | Nested descendants with subtree memory, largest first. |
 | `find_port` | Which process listens on a port ("what is on :3000?"), or every listening socket. Returns pid, name, app, role, owning agent and container. |
-| `diagnose` | Findings with severity, PIDs and a suggested next step: memory/swap pressure, runaway CPU, memory growth, zombies, duplicate dev servers (with ports), heavy agent trees, heavy containers, idle local LLM runtimes. |
+| `agent_usage` | Each running coding agent and everything it spawned: processes, memory now and at peak, lifetime CPU time, CPU %, ports, busiest descendant, and a breakdown by role. Optional `agent_root_pid`. |
+| `diagnose` | Findings with severity, PIDs and a suggested next step: memory/swap pressure, runaway CPU, memory growth, zombies, duplicate dev servers (with ports), heavy agent trees, agent trees keeping 1.5+ cores busy (`agent_cpu_hog`), heavy containers, idle local LLM runtimes. |
 | `plan_action` | Dry run of terminating (`action: term`), force-killing (`kill`) or renicing (`renice` with `nice`) a process, optionally with its descendants. Returns targets (with their container), protected processes skipped, memory freed, notes, whether policy allows it, and a token. Changes nothing. |
 | `execute_action` | Executes a plan. Needs the token and the same `pid`, `action` (and `nice`) and `include_children`. Annotated `destructiveHint: true`. |
 | `recent_actions` | Audit log of plans and executions (agents and TUI), pending plans, and the current policy. |
+| `await_approval` | When `execute_action` returned `awaiting_approval`, waits (up to `timeout_ms`, max 60 s) for the user to approve or deny in the TUI. Returns `approved`, `denied` or `pending`. |
 
 Everything except `execute_action` is annotated `readOnlyHint: true`.
 Errors such as an unknown PID or a refused action come back as tool results
@@ -104,6 +106,30 @@ The token is a guard against mistakes and stale plans, not a security
 boundary: anything that can run `treetop` as the user can also send signals
 directly.
 
+### When the user approves in the TUI
+
+With `approval = "tui"` in `[agent]`, `execute_action` does not act on its
+own. It returns (as a normal result, not an error):
+
+```json
+{"status": "awaiting_approval", "approval_id": "f4b99fe0…", "next_step": "…"}
+```
+
+The request appears in the user's treetop TUI (`a` overlay, `y` / `n`). The
+agent should:
+
+1. Tell the user it is waiting for their approval in treetop.
+2. Call `await_approval {approval_id}` (repeat while it returns `pending`),
+   or on the CLI run `treetop wait --until approved:<id>` (exit 0 approved,
+   1 denied, 124 timed out).
+3. Once approved, call `execute_action` again with the same arguments and
+   token. If denied, do not retry; ask the user what they want instead.
+
+The CLI reports the same state with exit code 3 and, with `--json`,
+`{"status": "awaiting_approval", "approval_id": …}`. Requests expire with
+the token (`approval_ttl_secs`, default 600). There is no way to approve
+from the command line, by design.
+
 ### Example prompts
 
 - "What is using the most memory right now?"
@@ -112,6 +138,7 @@ directly.
 - "Which app has the most processes?"
 - "Run a diagnose and tell me what needs attention."
 - "That dev server on 5173 is a duplicate; plan stopping it and ask me first."
+- "How much CPU time have you and your subprocesses used today?"
 
 ## JSON CLI
 
@@ -157,3 +184,9 @@ disabled there, because a tile stands for many processes.
 - **Containers.** On Linux each process carries `container: {runtime, id, name}`. When a plan's targets run in a container, its `notes` say so: stop the container with its runtime instead of killing processes inside it. On macOS and Windows containers run inside a VM and `container` is `null`.
 - **GPU and local models.** `gpu_memory_bytes` is set where the platform reports it (NVIDIA on Linux/Windows, AMD/Intel on Linux); `null` means unknown, not zero. Processes like `ollama serve` or `llama-server` have `role: "llm_runtime"`; `diagnose` reports one that holds ≥2 GB while idle.
 - **Renice before kill.** A runaway build or test run can often be slowed instead of killed: plan `action: renice` with `nice: 10`. The user must list `"renice"` in `allowed_signals`; lowering niceness (raising priority) also needs `allow_priority_raise = true`.
+
+## Humans in the loop (v0.6)
+
+- **Approvals.** See [When the user approves in the TUI](#when-the-user-approves-in-the-tui). Handle `awaiting_approval` as a normal outcome, not a failure.
+- **Agent accounting.** `agent_usage` (or `treetop agents --json`) reports each coding agent tree: `process_count`, `memory_bytes`, `peak_memory_bytes` (sum of members' peaks, an upper bound), `cpu_time_ms` (lifetime CPU of processes still running), `cpu_percent`, `listening_ports`, `busiest_pid` and `roles`. Every process in `--json` output also carries `cpu_time_ms` and `peak_memory_bytes` (`null` where unreadable, e.g. other users' processes).
+- **CPU hogs.** `diagnose` reports `agent_cpu_hog` when an agent tree keeps 1.5+ cores busy across samples, naming the busiest descendant and suggesting a renice.
