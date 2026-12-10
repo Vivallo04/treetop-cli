@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -495,10 +495,24 @@ pub fn decision(entries: &[AuditEntry], id: &str) -> Option<bool> {
         })
 }
 
+/// True once an approved request has been executed: an approval is good
+/// for one execution.
+pub fn approval_used(entries: &[AuditEntry], id: &str) -> bool {
+    entries
+        .iter()
+        .any(|e| e.event == "executed" && e.approval_id.as_deref() == Some(id))
+}
+
 /// Agent requests waiting for a human: awaiting, undecided, not expired and
 /// not executed since.
 pub fn pending_approvals(entries: &[AuditEntry]) -> Vec<&AuditEntry> {
     let now = now_unix();
+    // One pass for decisions and executions, so this stays linear.
+    let settled: HashSet<&str> = entries
+        .iter()
+        .filter(|e| matches!(e.event.as_str(), "approved" | "denied" | "executed"))
+        .filter_map(|e| e.approval_id.as_deref())
+        .collect();
     let mut seen = HashSet::new();
     entries
         .iter()
@@ -508,7 +522,7 @@ pub fn pending_approvals(entries: &[AuditEntry]) -> Vec<&AuditEntry> {
                 && e.expires_at_unix.is_some_and(|x| x >= now)
                 && e.approval_id
                     .as_deref()
-                    .is_some_and(|id| decision(entries, id).is_none() && seen.insert(id))
+                    .is_some_and(|id| !settled.contains(id) && seen.insert(id))
         })
         .collect()
 }
@@ -590,13 +604,21 @@ pub fn execute(
         let id = token.and_then(approval_id).expect("token checked above");
         let entries = audit.tail(2000);
         match decision(&entries, &id) {
+            Some(true) if approval_used(&entries, &id) => {
+                return Err(ActionError::Token(
+                    "this approval was already used; plan again and ask the user again".into(),
+                ));
+            }
             Some(true) => {}
             Some(false) => return Err(ActionError::Denied(id)),
             None => {
                 if !entries.iter().any(|e| {
                     e.event == "awaiting_approval" && e.approval_id.as_deref() == Some(&id)
                 }) {
-                    audit.append(&AuditEntry::awaiting(actor, &fresh, &id));
+                    let mut request = AuditEntry::awaiting(actor, &fresh, &id);
+                    // The request lives as long as the token, not the re-plan.
+                    request.expires_at_unix = token.and_then(token_expiry);
+                    audit.append(&request);
                 }
                 return Err(ActionError::AwaitingApproval(id));
             }
@@ -642,7 +664,11 @@ pub fn execute(
         outcomes,
         memory_freed_bytes: freed,
     };
-    audit.append(&AuditEntry::executed(actor, &fresh, &result));
+    let mut done = AuditEntry::executed(actor, &fresh, &result);
+    if needs_approval {
+        done.approval_id = token.and_then(approval_id);
+    }
+    audit.append(&done);
     Ok(result)
 }
 
@@ -789,18 +815,34 @@ impl AuditLog {
         }
     }
 
-    /// Most recent entries, newest last.
+    /// Most recent entries, newest last. Reads only the end of the file, so
+    /// the cost does not grow with the log.
     pub fn tail(&self, limit: usize) -> Vec<AuditEntry> {
-        let Ok(f) = std::fs::File::open(&self.path) else {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut f) = std::fs::File::open(&self.path) else {
             return Vec::new();
         };
-        let all: Vec<AuditEntry> = std::io::BufReader::new(f)
-            .lines()
-            .map_while(Result::ok)
-            .filter_map(|l| serde_json::from_str(&l).ok())
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        // Entries are a few hundred bytes; allow 4 KiB each.
+        let want = (limit as u64).saturating_mul(4096).max(64 * 1024);
+        let start = len.saturating_sub(want);
+        let mut buf = Vec::new();
+        if f.seek(SeekFrom::Start(start)).is_err() || f.read_to_end(&mut buf).is_err() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines: Vec<&str> = text.lines().collect();
+        if start > 0 && !lines.is_empty() {
+            lines.remove(0); // a partial line
+        }
+        let mut out: Vec<AuditEntry> = lines
+            .iter()
+            .rev()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .take(limit)
             .collect();
-        let skip = all.len().saturating_sub(limit);
-        all.into_iter().skip(skip).collect()
+        out.reverse();
+        out
     }
 
     /// Agent (non-TUI) actions executed at or after `since`.
@@ -1168,6 +1210,18 @@ mod tests {
             run(GHOST, &tok_a, Actor::Mcp).is_ok(),
             "approved plan executes"
         );
+        // ... once: the same approval does not run it again.
+        assert!(matches!(
+            run(GHOST, &tok_a, Actor::Mcp),
+            Err(ActionError::Token(m)) if m.contains("already used")
+        ));
+        // The request expires with its token, not with the re-plan.
+        let req = audit
+            .tail(100)
+            .into_iter()
+            .find(|e| e.event == "awaiting_approval")
+            .unwrap();
+        assert_eq!(req.expires_at_unix, token_expiry(&tok_a));
         assert!(matches!(
             run(OTHER, &tok_b, Actor::Mcp),
             Err(ActionError::AwaitingApproval(_))
@@ -1426,6 +1480,29 @@ mod tests {
         waiting.ts_unix += 1;
         audit.append(&waiting);
         assert!(pending_plans(&audit.tail(10)).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tail_reads_the_end_of_a_long_log() {
+        let dir = std::env::temp_dir().join(format!("tt-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let audit = AuditLog {
+            path: dir.join("audit.jsonl"),
+        };
+        for pid in 0..3000u32 {
+            audit.append(&AuditEntry::tui_action(
+                ActionKind::Terminate,
+                pid,
+                "w",
+                0,
+                true,
+            ));
+        }
+        let last = audit.tail(5);
+        let pids: Vec<u32> = last.iter().map(|e| e.root_pid).collect();
+        assert_eq!(pids, vec![2995, 2996, 2997, 2998, 2999]);
+        assert_eq!(audit.tail(10_000).len(), 3000);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

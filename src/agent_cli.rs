@@ -172,10 +172,16 @@ pub fn run_action(config: &Config, args: ActionArgs) -> Result<i32> {
                     ActionKind::Kill => format!("kill {pid} --signal kill"),
                     ActionKind::Renice(n) => format!("renice {pid} --nice {n}"),
                 };
-                println!(
-                    "\nTo execute within {}s:\n  treetop {cmd}{tree} --confirm {tok}",
-                    config.agent.token_ttl_secs
-                );
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let left = plan.expires_at_unix.saturating_sub(now);
+                println!("\nTo execute within {left}s:\n  treetop {cmd}{tree} --confirm {tok}");
+                if config.agent.needs_approval() {
+                    println!(
+                        "Execution then waits for your approval in the treetop TUI (press a, then y or n)."
+                    );
+                }
             }
             (None, None) => println!("\nNothing to do."),
         }
@@ -303,15 +309,37 @@ pub fn wait(
             .iter()
             .map(|c| c.evaluate_with(&snap, decide))
             .collect();
-        // A denial will never turn into an approval: stop now.
-        if let Some(c) = conds
-            .iter()
-            .find(|c| c.approval_id().is_some_and(|id| decide(id) == Some(false)))
-        {
+        // A denied, unknown or expired request will never be approved:
+        // stop now rather than wait out the timeout.
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let hopeless = conds.iter().find_map(|c| {
+            let id = c.approval_id()?;
+            let request = entries
+                .iter()
+                .rev()
+                .find(|e| e.event == "awaiting_approval" && e.approval_id.as_deref() == Some(id));
+            match (decide(id), request) {
+                (Some(false), _) => Some(("denied", c)),
+                (Some(true), _) => None,
+                (None, None) => Some(("unknown", c)),
+                (None, Some(r)) if r.expires_at_unix.is_some_and(|x| x < now_unix) => {
+                    Some(("expired", c))
+                }
+                (None, Some(_)) => None,
+            }
+        });
+        if let Some((why, c)) = hopeless {
             if as_json {
-                print_json(&json!({"met": false, "denied": c.text, "conditions": status}))?;
+                print_json(&json!({"met": false, why: c.text, "conditions": status}))?;
             } else {
-                println!("denied: {}", c.text);
+                let what = match why {
+                    "unknown" => "no approval request with this id",
+                    "expired" => "the request expired before anyone decided",
+                    _ => "denied",
+                };
+                println!("{what}: {}", c.text);
             }
             return Ok(1);
         }
@@ -369,16 +397,20 @@ pub fn list_actions(config: &Config, limit: usize, as_json: bool) -> Result<i32>
     }
     let _ = writeln!(
         out,
-        "{:>8}  {:<5} {:<8} {:<4} {:>7}  {:<20} {:>7}  {:>4}  {:>10}",
+        "{:>8}  {:<5} {:<8} {:<6} {:>7}  {:<20} {:>7}  {:>4}  {:>10}",
         "when", "actor", "event", "sig", "pid", "name", "targets", "ok", "memory"
     );
     for e in &entries {
         let _ = writeln!(
             out,
-            "{:>8}  {:<5} {:<8} {:<4} {:>7}  {:<20} {:>7}  {:>4}  {:>10}",
+            "{:>8}  {:<5} {:<8} {:<6} {:>7}  {:<20} {:>7}  {:>4}  {:>10}",
             actions::ago(e.ts_unix),
             format!("{:?}", e.actor).to_lowercase(),
-            e.event,
+            if e.event == "awaiting_approval" {
+                "awaiting"
+            } else {
+                e.event.as_str()
+            },
             e.action.policy_name(),
             e.root_pid,
             e.root_name.chars().take(20).collect::<String>(),

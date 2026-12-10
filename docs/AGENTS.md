@@ -62,7 +62,7 @@ If `treetop` is not on the agent's `PATH`, use the absolute path to the binary.
 | `plan_action` | Dry run of terminating (`action: term`), force-killing (`kill`) or renicing (`renice` with `nice`) a process, optionally with its descendants. Returns targets (with their container), protected processes skipped, memory freed, notes, whether policy allows it, and a token. Changes nothing. |
 | `execute_action` | Executes a plan. Needs the token and the same `pid`, `action` (and `nice`) and `include_children`. Annotated `destructiveHint: true`. |
 | `recent_actions` | Audit log of plans and executions (agents and TUI), pending plans, and the current policy. |
-| `await_approval` | When `execute_action` returned `awaiting_approval`, waits (up to `timeout_ms`, max 60 s) for the user to approve or deny in the TUI. Returns `approved`, `denied` or `pending`. |
+| `await_approval` | When `execute_action` returned `awaiting_approval`, waits (up to `timeout_ms`, max 60 s) for the user to approve or deny in the TUI. Returns `approved`, `denied`, `expired` or `pending`. |
 
 Everything except `execute_action` is annotated `readOnlyHint: true`.
 Errors such as an unknown PID or a refused action come back as tool results
@@ -121,7 +121,7 @@ agent should:
 1. Tell the user it is waiting for their approval in treetop.
 2. Call `await_approval {approval_id}` (repeat while it returns `pending`),
    or on the CLI run `treetop wait --until approved:<id>` (exit 0 approved,
-   1 denied, 124 timed out).
+   1 denied, unknown or expired, 124 timed out).
 3. Once approved, call `execute_action` again with the same arguments and
    token. If denied, do not retry; ask the user what they want instead.
 

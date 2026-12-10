@@ -374,11 +374,25 @@ impl App {
             .cloned()
             .collect();
         self.pending_approvals = approvals.len();
-        let selected = self
-            .activity
-            .as_ref()
-            .map_or(0, |a| a.selected)
-            .min(approvals.len().saturating_sub(1));
+        // Keep the highlight on the same request when new ones arrive (the
+        // list is newest first), so `y` never lands on an unseen request.
+        let selected = match &self.activity {
+            Some(old) => {
+                let old_id = old
+                    .approvals
+                    .get(old.selected)
+                    .and_then(|e| e.approval_id.clone());
+                old_id
+                    .and_then(|id| {
+                        approvals
+                            .iter()
+                            .position(|e| e.approval_id.as_deref() == Some(id.as_str()))
+                    })
+                    .unwrap_or(old.selected)
+            }
+            None => 0,
+        }
+        .min(approvals.len().saturating_sub(1));
         let entries: Vec<AuditEntry> = all[all.len().saturating_sub(50)..].to_vec();
         let pending = crate::actions::pending_plans(&entries)
             .into_iter()
@@ -479,9 +493,6 @@ impl App {
     pub fn refresh_data(&mut self) {
         self.snapshot = self.collector.refresh();
         self.needs_relayout = true;
-        if self.activity.is_some() {
-            self.rebuild_activity();
-        }
 
         // Record system-level CPU history
         let cpu_val = (self.snapshot.cpu_usage_percent * 100.0) as u64;
@@ -512,10 +523,11 @@ impl App {
         // Agent requests waiting for you: keep the pill and overlay current.
         if self.activity.is_some() {
             self.rebuild_activity();
-        } else {
-            self.pending_approvals = self.audit.as_ref().map_or(0, |a| {
-                crate::actions::pending_approvals(&a.tail(2000)).len()
-            });
+        } else if self.tui_approval {
+            self.pending_approvals = self
+                .audit
+                .as_ref()
+                .map_or(0, |a| crate::actions::pending_approvals(&a.tail(500)).len());
         }
 
         // Clear expired status messages (older than 3 seconds)
@@ -1495,6 +1507,50 @@ mod tests {
         assert_eq!(crate::actions::decision(&entries, "aaaa"), Some(false));
         assert_eq!(crate::actions::decision(&entries, "bbbb"), Some(true));
         assert_eq!(app.pending_approvals, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn approval_selection_follows_the_request_when_new_ones_arrive() {
+        use crate::actions::{AuditEntry, AuditLog};
+        let dir = std::env::temp_dir().join(format!("tt-app-follow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let audit = AuditLog {
+            path: dir.join("audit.jsonl"),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let request = |pid: u32, id: &str| {
+            let mut e = AuditEntry::tui_action(ActionKind::Terminate, pid, "w", 0, true);
+            e.actor = crate::actions::Actor::Mcp;
+            e.event = "awaiting_approval".into();
+            e.approval_id = Some(id.into());
+            e.expires_at_unix = Some(now + 600);
+            e
+        };
+        audit.append(&request(41, "aaaa"));
+        let mut app =
+            make_test_app_with_processes(vec![make_test_process(1, "a", 1, 0.0)], SortMode::Memory);
+        app.audit = Some(AuditLog {
+            path: audit.path.clone(),
+        });
+        app.dispatch(Action::ToggleActivity);
+        // A new request arrives while the user is looking at "aaaa".
+        audit.append(&request(42, "bbbb"));
+        app.rebuild_activity();
+        let view = app.activity.as_ref().unwrap();
+        assert_eq!(view.approvals[0].approval_id.as_deref(), Some("bbbb"));
+        assert_eq!(
+            view.approvals[view.selected].approval_id.as_deref(),
+            Some("aaaa"),
+            "highlight stays on the request being read"
+        );
+        app.dispatch(Action::ApproveSelected);
+        let entries = audit.tail(10);
+        assert_eq!(crate::actions::decision(&entries, "aaaa"), Some(true));
+        assert_eq!(crate::actions::decision(&entries, "bbbb"), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

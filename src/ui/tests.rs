@@ -495,3 +495,43 @@ fn activity_overlay_fits_small_terminals_by_dropping_old_entries() {
         "footer kept: {small}"
     );
 }
+
+#[test]
+fn approvals_list_scrolls_to_keep_the_selection_visible() {
+    use crate::actions::{ActionKind, AuditEntry};
+    use crate::app::ActivityView;
+    let approvals: Vec<AuditEntry> = (0..8)
+        .map(|i| {
+            let mut e = AuditEntry::tui_action(ActionKind::Terminate, 200 + i, "req", 0, true);
+            e.event = "awaiting_approval".into();
+            e.approval_id = Some(format!("id{i}"));
+            e
+        })
+        .collect();
+    let view = |selected| ActivityView {
+        tui_approval: true,
+        agent_actions_enabled: true,
+        audit_path: None,
+        entries: vec![],
+        pending: vec![],
+        findings: vec![],
+        approvals: approvals.clone(),
+        selected,
+        agents: Vec::new(),
+    };
+    let render = |v: &ActivityView| {
+        render_to_string(110, 50, |frame| {
+            crate::ui::activity::render(frame, frame.area(), v, &make_theme())
+        })
+    };
+    let top = render(&view(0));
+    assert!(
+        top.contains("req [200]") && !top.contains("req [205]"),
+        "{top}"
+    );
+    assert!(top.contains("3 more below"), "{top}");
+    let bottom = render(&view(7));
+    assert!(bottom.contains("req [207]"), "selected row shown: {bottom}");
+    assert!(bottom.contains("3 newer above"), "{bottom}");
+    assert!(bottom.contains("approve here"), "{bottom}");
+}

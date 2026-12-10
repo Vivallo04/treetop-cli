@@ -318,3 +318,21 @@ fn agents_json_lists_agent_trees() {
     let out = treetop().arg("agents").output().unwrap();
     assert!(out.status.success(), "{out:?}");
 }
+
+#[test]
+fn waiting_on_an_unknown_approval_fails_fast() {
+    let env = Env::new("unknown", "approval = 'tui'");
+    let started = Instant::now();
+    // --timeout-ms 0 means "no timeout": this must still return.
+    let (code, v) = env.json(&[
+        "wait",
+        "--until",
+        "approved:0123456789abcdef",
+        "--timeout-ms",
+        "0",
+        "--json",
+    ]);
+    assert_eq!(code, 1, "{v}");
+    assert!(v.get("unknown").is_some(), "{v}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}

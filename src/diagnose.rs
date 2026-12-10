@@ -431,9 +431,19 @@ pub fn analyse(samples: &[SystemSnapshot], duration_ms: u64, self_pid: u32) -> R
                 avg(busiest)
             ),
             pids,
-            suggestion: format!(
-                "lower its priority with `treetop renice {busiest} --nice 10` (dry run) before stopping anything"
-            ),
+            suggestion: match crate::system::kill::current_niceness(busiest) {
+                Some(n) if n >= 19 => format!(
+                    "{name} is already at the lowest priority; if it should not be running, plan `treetop kill {busiest}` (dry run)"
+                ),
+                // Never suggest a value that would raise its priority.
+                Some(n) => format!(
+                    "lower its priority with `treetop renice {busiest} --nice {}` (dry run) before stopping anything",
+                    (n + 5).clamp(10, 19)
+                ),
+                None => format!(
+                    "lower its priority with `treetop renice {busiest} --nice 10` (dry run) before stopping anything"
+                ),
+            },
         });
     }
 

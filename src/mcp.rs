@@ -477,13 +477,22 @@ impl Server {
         loop {
             let entries = audit.tail(2000);
             let decided = actions::decision(&entries, &id);
-            let known = entries
-                .iter()
-                .any(|e| e.approval_id.as_deref() == Some(id.as_str()));
+            let request = entries.iter().rev().find(|e| {
+                e.event == "awaiting_approval" && e.approval_id.as_deref() == Some(id.as_str())
+            });
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let expired = request
+                .and_then(|r| r.expires_at_unix)
+                .is_some_and(|x| x < now);
             let status = match decided {
                 Some(true) => "approved",
                 Some(false) => "denied",
-                None if !known => return Err(format!("no approval request with id {id}")),
+                None if request.is_none() => {
+                    return Err(format!("no approval request with id {id}"));
+                }
+                None if expired => "expired",
                 None if started.elapsed() >= Duration::from_millis(timeout) => "pending",
                 None => {
                     std::thread::sleep(Duration::from_millis(250));
@@ -494,6 +503,9 @@ impl Server {
                 "approved" => "Call execute_action again with the same arguments and token.",
                 "denied" => {
                     "The user declined. Do not retry this action; ask them what to do instead."
+                }
+                "expired" => {
+                    "Nobody decided before the request expired. Plan the action again if it is still needed."
                 }
                 _ => {
                     "Still undecided. Call await_approval again, or tell the user it is waiting in the treetop TUI (press a)."
@@ -750,7 +762,7 @@ fn tool_definitions() -> Value {
         {
             "name": "await_approval",
             "title": "Wait for a human's approval",
-            "description": "When execute_action returns status awaiting_approval (the user set approval = \"tui\"), wait for the user to approve or deny it in the treetop TUI. Returns approved, denied or pending (timed out). After approved, call execute_action again with the same arguments and token.",
+            "description": "When execute_action returns status awaiting_approval (the user set approval = \"tui\"), wait for the user to approve or deny it in the treetop TUI. Returns approved, denied, expired or pending (timed out). After approved, call execute_action again with the same arguments and token.",
             "inputSchema": {"type": "object", "properties": {
                 "approval_id": {"type": "string", "description": "approval_id from execute_action"},
                 "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "description": "Default 30000"},

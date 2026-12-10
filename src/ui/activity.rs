@@ -115,7 +115,15 @@ fn build_lines<'a>(view: &ActivityView, theme: &Theme, recent: usize) -> Vec<Lin
             &format!("Awaiting your approval ({})", view.approvals.len()),
             theme,
         ));
-        for (i, e) in view.approvals.iter().enumerate().take(5) {
+        // Show five requests, scrolled so the selected one is always visible.
+        let first = view.selected.saturating_sub(4);
+        if first > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("   … {first} newer above"),
+                Style::default().fg(theme.text_secondary),
+            )));
+        }
+        for (i, e) in view.approvals.iter().enumerate().skip(first).take(5) {
             let selected = i == view.selected;
             let mut line = entry_line(e, theme);
             line.spans.insert(
@@ -147,6 +155,13 @@ fn build_lines<'a>(view: &ActivityView, theme: &Theme, recent: usize) -> Vec<Lin
                     Style::default().fg(theme.text_secondary),
                 )));
             }
+        }
+        let below = view.approvals.len().saturating_sub(first + 5);
+        if below > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("   … {below} more below"),
+                Style::default().fg(theme.text_secondary),
+            )));
         }
         lines.push(Line::from(Span::styled(
             "   y approve · n deny · ↑↓ select",
