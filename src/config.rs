@@ -95,6 +95,7 @@ pub struct KeybindsConfig {
     pub help: String,
     pub cycle_sort: String,
     pub refresh: String,
+    pub toggle_group: String,
 }
 
 impl Default for KeybindsConfig {
@@ -112,6 +113,7 @@ impl Default for KeybindsConfig {
             help: "?".to_string(),
             cycle_sort: "s".to_string(),
             refresh: "r".to_string(),
+            toggle_group: "g".to_string(),
         }
     }
 }

@@ -1,8 +1,8 @@
 ---
 source: src/ui/tests.rs
-assertion_line: 106
+assertion_line: 107
 expression: output
 ---
-╭ TREETOP ─────────────────────╮╭ RAM Usage ───╮╭ SWAP Usage ──╮╭ CPU Activity ╮
-│ live  > alpha  Memory  Procs:││██400/976 MB  ││██61/488 MB   ││   ▁▁         │
+╭ TREETOP ─────────────────────╮╭ RAM Usage ───╮╭ SWAP Usage ──╮╭ CPU 12% ─────╮
+│ live  > alpha  Procs: 2      ││██400/976 MB  ││██61/488 MB   ││   ▁▁         │
 ╰──────────────────────────────╯╰──────────────╯╰──────────────╯╰──────────────╯
