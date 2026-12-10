@@ -4,8 +4,12 @@
 //! agents. Bump [`SCHEMA_VERSION`] on any breaking change to field names,
 //! types or semantics; adding new optional fields is not breaking.
 
+use std::collections::HashMap;
+
+use schemars::JsonSchema;
 use serde::Serialize;
 
+use crate::system::grouping::{self, GroupBy, GroupKind, ProcessClass, ProcessRole};
 use crate::system::process::{ProcessInfo, ProcessTree};
 use crate::system::snapshot::SystemSnapshot;
 
@@ -40,9 +44,13 @@ pub struct ExportOptions {
     pub sort: ExportSort,
     /// Omit command lines (they can contain tokens or other secrets).
     pub omit_command: bool,
+    /// Also emit rolled-up groups (apps/agents, or users).
+    pub group_by: Option<GroupBy>,
 }
 
-#[derive(Debug, Serialize)]
+/// One snapshot of the system as seen by treetop.
+#[derive(Debug, Serialize, JsonSchema)]
+#[schemars(title = "treetop snapshot")]
 pub struct JsonSnapshot {
     pub schema_version: u32,
     pub treetop_version: &'static str,
@@ -53,9 +61,33 @@ pub struct JsonSnapshot {
     /// True when `top` dropped some matching processes.
     pub truncated: bool,
     pub processes: Vec<JsonProcess>,
+    /// Grouping requested with `--group-by`, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<GroupBy>,
+    /// Rolled-up groups (present only with `--group-by`). `top` applies to
+    /// this list separately from `processes`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groups: Option<Vec<JsonGroup>>,
 }
 
-#[derive(Debug, Serialize)]
+/// A rollup of related processes: an app with its helpers, a coding agent
+/// with everything it spawned, or all processes of one user.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct JsonGroup {
+    /// Stable key, e.g. `app:firefox`, `agent:4242`, `user:1000`.
+    pub key: String,
+    pub kind: GroupKind,
+    pub label: String,
+    pub process_count: usize,
+    pub memory_bytes: u64,
+    pub cpu_percent: f32,
+    /// Largest member by memory.
+    pub top_pid: u32,
+    /// Member PIDs, largest memory first.
+    pub pids: Vec<u32>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct JsonSystem {
     pub memory_total_bytes: u64,
     pub memory_used_bytes: u64,
@@ -68,7 +100,7 @@ pub struct JsonSystem {
     pub process_count: usize,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct JsonProcess {
     pub pid: u32,
     /// 0 when the process has no parent.
@@ -89,17 +121,30 @@ pub struct JsonProcess {
     pub io_read_bytes: Option<u64>,
     pub io_write_bytes: Option<u64>,
     pub children: Vec<u32>,
+    /// App this process belongs to (helpers resolve to their owning app).
+    pub app: String,
+    /// What the process is doing, when recognised.
+    pub role: Option<ProcessRole>,
+    /// PID of the coding agent this process belongs to (itself if it is one).
+    pub agent_root_pid: Option<u32>,
+    /// Group key under `--group-by`, if grouping was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 impl JsonSnapshot {
     pub fn from_snapshot(snapshot: &SystemSnapshot, opts: &ExportOptions) -> Self {
         let tree = &snapshot.process_tree;
         let subtree = tree.all_subtree_sizes();
+        let classes = grouping::classify(tree);
 
         let mut matched: Vec<&ProcessInfo> = select(tree, opts.filter.as_deref());
         sort_processes(&mut matched, opts.sort);
 
         let matched_process_count = matched.len();
+        let groups = opts
+            .group_by
+            .map(|by| build_groups(&matched, &classes, by, opts.sort, opts.top));
         if let Some(n) = opts.top {
             matched.truncate(n);
         }
@@ -107,25 +152,35 @@ impl JsonSnapshot {
 
         let processes = matched
             .into_iter()
-            .map(|p| JsonProcess {
-                pid: p.pid,
-                ppid: p.ppid,
-                name: p.name.clone(),
-                command: if opts.omit_command {
-                    None
-                } else {
-                    Some(p.command.clone())
-                },
-                memory_bytes: p.memory_bytes,
-                subtree_memory_bytes: subtree.get(&p.pid).copied().unwrap_or(p.memory_bytes),
-                cpu_percent: round2(p.cpu_percent),
-                state: p.status.label(),
-                user_id: p.user_id.as_deref().map(plain_id),
-                group_name: p.group_name.clone(),
-                priority: p.priority,
-                io_read_bytes: p.io_stats.map(|io| io.read_bytes),
-                io_write_bytes: p.io_stats.map(|io| io.write_bytes),
-                children: p.children.clone(),
+            .map(|p| {
+                let class = classes.get(&p.pid).cloned().unwrap_or_default();
+                let group = opts
+                    .group_by
+                    .map(|by| grouping::group_of(p, &class, &classes, by).0);
+                JsonProcess {
+                    pid: p.pid,
+                    ppid: p.ppid,
+                    name: p.name.clone(),
+                    command: if opts.omit_command {
+                        None
+                    } else {
+                        Some(p.command.clone())
+                    },
+                    memory_bytes: p.memory_bytes,
+                    subtree_memory_bytes: subtree.get(&p.pid).copied().unwrap_or(p.memory_bytes),
+                    cpu_percent: round2(p.cpu_percent),
+                    state: p.status.label(),
+                    user_id: p.user_id.clone(),
+                    group_name: p.group_name.clone(),
+                    priority: p.priority,
+                    io_read_bytes: p.io_stats.map(|io| io.read_bytes),
+                    io_write_bytes: p.io_stats.map(|io| io.write_bytes),
+                    children: p.children.clone(),
+                    app: class.app,
+                    role: class.role,
+                    agent_root_pid: class.agent_root,
+                    group,
+                }
             })
             .collect();
 
@@ -149,8 +204,90 @@ impl JsonSnapshot {
             matched_process_count,
             truncated,
             processes,
+            group_by: opts.group_by,
+            groups,
         }
     }
+}
+
+fn build_groups(
+    procs: &[&ProcessInfo],
+    classes: &HashMap<u32, ProcessClass>,
+    by: GroupBy,
+    sort: ExportSort,
+    top: Option<usize>,
+) -> Vec<JsonGroup> {
+    let mut map: HashMap<String, JsonGroup> = HashMap::new();
+    let mut members: HashMap<String, Vec<(u64, u32)>> = HashMap::new();
+    for p in procs {
+        let class = classes.get(&p.pid).cloned().unwrap_or_default();
+        let (key, kind, label) = grouping::group_of(p, &class, classes, by);
+        let g = map.entry(key.clone()).or_insert_with(|| JsonGroup {
+            key: key.clone(),
+            kind,
+            label,
+            process_count: 0,
+            memory_bytes: 0,
+            cpu_percent: 0.0,
+            top_pid: p.pid,
+            pids: Vec::new(),
+        });
+        g.process_count += 1;
+        g.memory_bytes += p.memory_bytes;
+        g.cpu_percent += p.cpu_percent;
+        members
+            .entry(key)
+            .or_default()
+            .push((p.memory_bytes, p.pid));
+    }
+    let mut groups: Vec<JsonGroup> = map
+        .into_values()
+        .map(|mut g| {
+            let mut m = members.remove(&g.key).unwrap_or_default();
+            m.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            g.pids = m.iter().map(|(_, pid)| *pid).collect();
+            g.top_pid = g.pids.first().copied().unwrap_or(g.top_pid);
+            g.cpu_percent = round2(g.cpu_percent);
+            g
+        })
+        .collect();
+    match sort {
+        ExportSort::Memory => groups.sort_by(|a, b| {
+            b.memory_bytes
+                .cmp(&a.memory_bytes)
+                .then_with(|| a.key.cmp(&b.key))
+        }),
+        ExportSort::Cpu => groups.sort_by(|a, b| {
+            b.cpu_percent
+                .total_cmp(&a.cpu_percent)
+                .then_with(|| a.key.cmp(&b.key))
+        }),
+        ExportSort::Name => groups.sort_by(|a, b| {
+            a.label
+                .to_lowercase()
+                .cmp(&b.label.to_lowercase())
+                .then_with(|| a.key.cmp(&b.key))
+        }),
+    }
+    if let Some(n) = top {
+        groups.truncate(n);
+    }
+    groups
+}
+
+/// JSON Schema (draft 2020-12) for the `--json` document.
+pub fn json_schema() -> serde_json::Value {
+    let mut schema =
+        serde_json::to_value(schemars::schema_for!(JsonSnapshot)).expect("schema serializes");
+    if let Some(obj) = schema.as_object_mut() {
+        obj.insert(
+            "$id".into(),
+            serde_json::Value::String(format!(
+                "https://github.com/Vivallo04/treetop-cli/schema/v{SCHEMA_VERSION}/snapshot.json"
+            )),
+        );
+    }
+    schema
 }
 
 fn select<'a>(tree: &'a ProcessTree, filter: Option<&str>) -> Vec<&'a ProcessInfo> {
@@ -183,15 +320,6 @@ fn sort_processes(procs: &mut [&ProcessInfo], sort: ExportSort) {
                 .then_with(|| a.pid.cmp(&b.pid))
         }),
     }
-}
-
-/// sysinfo ids are stored via their Debug form (e.g. `Uid(1000)`); export
-/// the bare value so consumers get `"1000"`.
-fn plain_id(raw: &str) -> String {
-    raw.strip_suffix(')')
-        .and_then(|r| r.split_once('(').map(|(_, inner)| inner))
-        .unwrap_or(raw)
-        .to_string()
 }
 
 fn round2(v: f32) -> f32 {
@@ -265,6 +393,7 @@ mod tests {
             filter: Some("R".into()),
             sort: ExportSort::Cpu,
             omit_command: false,
+            group_by: None,
         };
         let out = JsonSnapshot::from_snapshot(&snapshot(), &opts);
         // "r" appears in every command line ("/usr/bin/..."), so all 4 match;
@@ -327,13 +456,6 @@ mod tests {
         ] {
             assert!(p.get(key).is_some(), "missing process key {key}");
         }
-    }
-
-    #[test]
-    fn user_id_is_exported_without_debug_wrapper() {
-        assert_eq!(plain_id("Uid(1000)"), "1000");
-        assert_eq!(plain_id("1000"), "1000");
-        assert_eq!(plain_id("S-1-5-18"), "S-1-5-18");
     }
 
     #[test]

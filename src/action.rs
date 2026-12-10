@@ -25,6 +25,7 @@ pub enum Action {
     Refresh,
     ZoomIn,
     ZoomOut,
+    ToggleGroupView,
     SelectAt(u16, u16),
     None,
 }

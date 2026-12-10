@@ -7,6 +7,7 @@ use ratatui::widgets::Paragraph;
 use crate::app::InputMode;
 use crate::ui::theme::Theme;
 
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     frame: &mut Frame,
     area: Rect,
@@ -15,6 +16,7 @@ pub fn render(
     status_message: Option<&(String, std::time::Instant)>,
     theme: &Theme,
     is_zoomed: bool,
+    group_view: bool,
 ) {
     let bg_style = Style::default().bg(theme.statusbar_bg);
 
@@ -68,20 +70,44 @@ pub fn render(
             Line::from(spans)
         }
         InputMode::Normal => {
-            let mut spans = Vec::new();
-            spans.extend(pill_spans("q", "Quit", theme));
-            spans.extend(pill_spans("/", "Filter", theme));
-            spans.extend(pill_spans("Enter", "Zoom", theme));
+            // (key, description, priority): lower priority numbers survive
+            // longer when the terminal is too narrow for every hint.
+            let mut pills: Vec<(&str, &str, u8)> =
+                vec![("q", "Quit", 0), ("/", "Filter", 2), ("Enter", "Zoom", 4)];
             if is_zoomed {
-                spans.extend(pill_spans("Esc", "Back", theme));
+                pills.push(("Esc", "Back", 1));
             }
-            spans.extend(pill_spans("k", "Kill", theme));
-            spans.extend(pill_spans("d", "Detail", theme));
-            spans.extend(pill_spans("c", "Color", theme));
-            spans.extend(pill_spans("t", "Theme", theme));
-            spans.extend(pill_spans("s", "Sort", theme));
-            spans.extend(pill_spans("?", "Help", theme));
-            spans.extend(pill_spans("\u{2190}\u{2193}\u{2191}\u{2192}", "Nav", theme));
+            pills.extend([
+                ("k", "Kill", 5),
+                ("g", if group_view { "Procs" } else { "Apps" }, 3),
+                ("d", "Detail", 6),
+                ("c", "Color", 8),
+                ("t", "Theme", 9),
+                ("s", "Sort", 7),
+                ("?", "Help", 1),
+                ("\u{2190}\u{2193}\u{2191}\u{2192}", "Nav", 10),
+            ]);
+            let width = area.width as usize;
+            let pill_width = |k: &str, d: &str| k.chars().count() + d.chars().count() + 4;
+            while pills.len() > 1
+                && pills
+                    .iter()
+                    .map(|(k, d, _)| pill_width(k, d))
+                    .sum::<usize>()
+                    > width
+            {
+                let drop = pills
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, p)| p.2)
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                pills.remove(drop);
+            }
+            let mut spans = Vec::new();
+            for (k, d, _) in pills {
+                spans.extend(pill_spans(k, d, theme));
+            }
             Line::from(spans)
         }
         InputMode::Help => {

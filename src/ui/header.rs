@@ -45,6 +45,7 @@ pub fn render(
     border_style: BorderStyle,
     breadcrumbs: &[(u32, String)],
     cpu_history: &VecDeque<u64>,
+    group_view: bool,
 ) {
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
@@ -64,12 +65,14 @@ pub fn render(
         theme,
         border_style,
         breadcrumbs,
+        group_view,
     );
     render_ram_gauge(frame, chunks[1], snapshot, theme, border_style);
     render_swap_gauge(frame, chunks[2], snapshot, theme, border_style);
     render_cpu_sparkline(frame, chunks[3], snapshot, theme, border_style, cpu_history);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_branding(
     frame: &mut Frame,
     area: Rect,
@@ -78,6 +81,7 @@ fn render_branding(
     theme: &Theme,
     border_style: BorderStyle,
     breadcrumbs: &[(u32, String)],
+    group_view: bool,
 ) {
     let block = card_block(" TREETOP ", theme, border_style);
 
@@ -92,6 +96,17 @@ fn render_branding(
             .add_modifier(Modifier::BOLD),
     )];
 
+    if group_view {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            " apps ",
+            Style::default()
+                .fg(theme.header_accent_fg)
+                .bg(theme.accent_mauve)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     for (_, name) in breadcrumbs {
         spans.push(Span::styled(
             " > ",
@@ -105,20 +120,40 @@ fn render_branding(
         ));
     }
 
-    spans.extend([
-        Span::raw("  "),
-        Span::styled(
-            color_mode.label().to_string(),
-            Style::default().fg(theme.text_secondary),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            format!("Procs: {}", snapshot.process_tree.processes.len()),
-            Style::default().fg(theme.text_secondary),
-        ),
-    ]);
+    // Narrow terminals: drop the color-mode label first, then shorten the
+    // process count, so what is shown is never clipped mid-word.
+    let used: usize = spans.iter().map(|s| s.width()).sum();
+    let procs = snapshot.process_tree.processes.len();
+    let room = (inner.width as usize).saturating_sub(used);
+    let mode = color_mode.label().to_string();
+    let long_procs = format!("Procs: {procs}");
+    let short_procs = format!("{procs}p");
+    let dim = Style::default().fg(theme.text_secondary);
+    if room >= 2 + mode.len() + 2 + long_procs.len() {
+        spans.extend([
+            Span::raw("  "),
+            Span::styled(mode, dim),
+            Span::raw("  "),
+            Span::styled(long_procs, dim),
+        ]);
+    } else if room >= 2 + long_procs.len() {
+        spans.extend([Span::raw("  "), Span::styled(long_procs, dim)]);
+    } else if room > short_procs.len() {
+        spans.extend([Span::raw(" "), Span::styled(short_procs, dim)]);
+    }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+}
+
+/// First title that fits on the card's top border (between the corners).
+fn fit_title(options: &[&str], area: Rect) -> String {
+    let room = area.width.saturating_sub(2) as usize;
+    options
+        .iter()
+        .find(|t| t.chars().count() <= room)
+        .or(options.last())
+        .map(|t| t.to_string())
+        .unwrap_or_default()
 }
 
 /// Pick the most detailed gauge label that fits `width` cells, so narrow
@@ -153,7 +188,11 @@ fn render_ram_gauge(
         0.0
     };
 
-    let ram_block = card_block(" RAM Usage ", theme, border_style);
+    let ram_block = card_block(
+        fit_title(&[" RAM Usage ", " RAM "], area),
+        theme,
+        border_style,
+    );
     let label = fitting_gauge_label(
         ram_used_mb,
         ram_total_mb,
@@ -189,7 +228,11 @@ fn render_swap_gauge(
         0.0
     };
 
-    let swap_block = card_block(" SWAP Usage ", theme, border_style);
+    let swap_block = card_block(
+        fit_title(&[" SWAP Usage ", " SWAP "], area),
+        theme,
+        border_style,
+    );
 
     let label = if snapshot.swap_total > 0 {
         fitting_gauge_label(
@@ -223,8 +266,16 @@ fn render_cpu_sparkline(
     border_style: BorderStyle,
     cpu_history: &VecDeque<u64>,
 ) {
+    let pct = snapshot.cpu_usage_percent;
     let cpu_block = card_block(
-        format!(" CPU Activity {:.0}% ", snapshot.cpu_usage_percent),
+        fit_title(
+            &[
+                &format!(" CPU Activity {pct:.0}% "),
+                &format!(" CPU {pct:.0}% "),
+                " CPU ",
+            ],
+            area,
+        ),
         theme,
         border_style,
     );

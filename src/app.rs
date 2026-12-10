@@ -37,6 +37,7 @@ pub struct ResolvedKeybinds {
     pub help: KeyCode,
     pub cycle_sort: KeyCode,
     pub refresh: KeyCode,
+    pub toggle_group: KeyCode,
 }
 
 impl ResolvedKeybinds {
@@ -54,6 +55,7 @@ impl ResolvedKeybinds {
             help: parse_key(&kb.help).unwrap_or(KeyCode::Char('?')),
             cycle_sort: parse_key(&kb.cycle_sort).unwrap_or(KeyCode::Char('s')),
             refresh: parse_key(&kb.refresh).unwrap_or(KeyCode::Char('r')),
+            toggle_group: parse_key(&kb.toggle_group).unwrap_or(KeyCode::Char('g')),
         }
     }
 
@@ -72,6 +74,10 @@ impl ResolvedKeybinds {
             (key_label(self.help), "Toggle help"),
             (key_label(self.cycle_sort), "Cycle sort mode"),
             (key_label(self.refresh), "Refresh data"),
+            (
+                key_label(self.toggle_group),
+                "Toggle app view (apps + agents)",
+            ),
         ];
         entries.push(("↑↓←→".to_string(), "Navigate"));
         entries.push(("Ctrl+C".to_string(), "Quit (always)"));
@@ -158,6 +164,8 @@ pub struct App {
     needs_relayout: bool,
     pub sort_mode: SortMode,
     pub keybinds: ResolvedKeybinds,
+    /// App view: helpers merged into their app, agents with their children.
+    pub group_view: bool,
 }
 
 impl App {
@@ -214,6 +222,7 @@ impl App {
             needs_relayout: true,
             sort_mode,
             keybinds,
+            group_view: false,
         }
     }
 
@@ -254,6 +263,47 @@ impl App {
         {
             self.status_message = None;
         }
+    }
+
+    /// Treemap items for app view: one tile per app/agent group, keyed by
+    /// the group's largest process, labelled with the member count.
+    fn group_items(&self, filter_lower: &str) -> Vec<TreemapItem> {
+        use crate::system::grouping::{self, GroupBy};
+        let tree = &self.snapshot.process_tree;
+        let classes = grouping::classify(tree);
+        let mut groups: HashMap<String, (String, u64, usize, u32, u64)> = HashMap::new();
+        for p in tree.processes.values() {
+            if p.memory_bytes == 0
+                || !(filter_lower.is_empty()
+                    || p.name.to_lowercase().contains(filter_lower)
+                    || p.command.to_lowercase().contains(filter_lower))
+            {
+                continue;
+            }
+            let Some(class) = classes.get(&p.pid) else {
+                continue;
+            };
+            let (key, _, label) = grouping::group_of(p, class, &classes, GroupBy::App);
+            let entry = groups.entry(key).or_insert((label, 0, 0, p.pid, 0));
+            entry.1 += p.memory_bytes;
+            entry.2 += 1;
+            if p.memory_bytes > entry.4 {
+                entry.3 = p.pid;
+                entry.4 = p.memory_bytes;
+            }
+        }
+        groups
+            .into_values()
+            .map(|(label, value, count, top_pid, _)| TreemapItem {
+                pid: top_pid,
+                label: if count > 1 {
+                    format!("{label} ×{count}")
+                } else {
+                    label
+                },
+                value,
+            })
+            .collect()
     }
 
     pub fn compute_layout(&mut self, width: u16, height: u16) {
@@ -321,6 +371,10 @@ impl App {
                 })
                 .collect()
         };
+
+        if self.group_view && source_pids.is_none() {
+            items = self.group_items(&filter_lower);
+        }
 
         #[cfg(feature = "perf-tracing")]
         drop(_build_items_span);
@@ -490,6 +544,9 @@ impl App {
         if code == kb.refresh {
             return Action::Refresh;
         }
+        if code == kb.toggle_group {
+            return Action::ToggleGroupView;
+        }
 
         Action::None
     }
@@ -554,6 +611,18 @@ impl App {
             }
             Action::ToggleDetailPanel => {
                 self.show_detail_panel = !self.show_detail_panel;
+                self.needs_relayout = true;
+            }
+            Action::ZoomIn if self.group_view => {
+                self.set_status("App view: press g for process view to zoom");
+            }
+            Action::Kill(_) | Action::ForceKill(_) if self.group_view => {
+                self.set_status("App view: press g for process view to kill a process");
+            }
+            Action::ToggleGroupView => {
+                self.group_view = !self.group_view;
+                self.zoom_stack.clear();
+                self.selected_index = 0;
                 self.needs_relayout = true;
             }
             Action::ZoomIn => self.zoom_in(),
@@ -696,6 +765,10 @@ impl App {
 
     pub fn is_zoomed(&self) -> bool {
         !self.zoom_stack.is_empty()
+    }
+
+    fn set_status(&mut self, msg: &str) {
+        self.status_message = Some((msg.to_string(), Instant::now()));
     }
 
     fn zoom_in(&mut self) {
@@ -861,6 +934,7 @@ mod tests {
             needs_relayout: true,
             sort_mode,
             keybinds: ResolvedKeybinds::from_config(&crate::config::KeybindsConfig::default()),
+            group_view: false,
         };
         app.compute_layout(100, 50);
         app

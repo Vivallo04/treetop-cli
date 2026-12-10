@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`--json` snapshot mode** - prints one versioned JSON snapshot (`schema_version: 1`) and exits, for scripts and AI agents; supports `--top`, `--sort memory|cpu|name`, `--filter`, `--no-cmd` and `--sample-ms`
 - **`--watch` NDJSON stream** - with `--json`, emits one compact snapshot per line every `--interval-ms` (default 2000) until interrupted or `--count` is reached; exits cleanly when the reader closes the pipe
+- **`treetop schema`** - prints the JSON Schema (draft 2020-12) of the `--json` document, generated from the same types that produce it
+- **App and agent grouping** - `--group-by app|user` adds rolled-up `groups`; helpers merge into their app, and a coding agent (Claude Code, Codex, Gemini CLI, …) groups with everything it spawned. Every process now carries `app`, `role` (`agent`, `mcp_server`, `language_server`, `dev_server`) and `agent_root_pid`
+- **`treetop mcp`** - read-only MCP server over stdio with `system_overview`, `top_processes`, `list_groups`, `find_processes`, `process_detail` and `process_tree`; command lines omitted unless requested
+- **TUI app view** - `g` toggles a treemap of apps and agent groups (e.g. `chrome ×4`); kill and zoom are disabled there
+- **docs/AGENTS.md** - setup for Claude Code, Codex, Cursor, Gemini CLI and Claude Desktop
+
+### Fixed
+
+- Header and key bar on narrow terminals: card titles shorten (`RAM`, `CPU 12%`), the process count compacts, and key hints drop by priority instead of being clipped mid-word
+- User and group ids are plain values (`1000`) everywhere, not `Uid(1000)`
+- Help overlay widens to fit its longest line
 
 ## [0.2.1] - 2026-12-09
 

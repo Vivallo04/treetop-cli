@@ -4,6 +4,7 @@ mod config;
 mod event;
 mod export;
 mod format;
+mod mcp;
 #[cfg(feature = "perf-tracing")]
 mod perf;
 mod system;
@@ -26,9 +27,15 @@ use event::{Event, EventHandler};
 #[derive(Parser)]
 #[command(
     name = "treetop",
-    about = "TUI system monitor with treemap visualization"
+    version,
+    about = "TUI system monitor with treemap visualization",
+    after_help = "Run without arguments for the interactive treemap. Use --json, `treetop mcp` \
+or `treetop schema` for scripts and AI agents."
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Path to config file
     #[arg(long)]
     config: Option<PathBuf>,
@@ -67,6 +74,11 @@ struct Cli {
         value_parser = ["memory", "mem", "cpu", "name"]
     )]
     sort: String,
+
+    /// With --json: also emit rolled-up groups: `app` (apps with their
+    /// helpers; coding agents with everything they spawned) or `user`.
+    #[arg(long, value_name = "BY", requires = "json", value_parser = ["app", "user"])]
+    group_by: Option<String>,
 
     /// With --json: omit command lines, which can contain secrets.
     #[arg(long, default_value_t = false, requires = "json")]
@@ -111,11 +123,29 @@ struct Cli {
     perf_output: PathBuf,
 }
 
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Print the JSON Schema of the --json document and exit.
+    Schema,
+    /// Run a Model Context Protocol server over stdio (read-only tools).
+    Mcp,
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     color_eyre::install()?;
 
     let cli = Cli::parse();
+
+    match cli.command {
+        Some(Command::Schema) => {
+            println!("{}", serde_json::to_string_pretty(&export::json_schema())?);
+            return Ok(());
+        }
+        Some(Command::Mcp) => return mcp::run_stdio(),
+        None => {}
+    }
+
     let config = load_config_for_cli(&cli);
 
     if cli.perf_capture {
@@ -222,6 +252,10 @@ fn run_json_snapshot(cli: &Cli) -> Result<()> {
         filter: cli.filter.clone(),
         sort,
         omit_command: cli.no_cmd,
+        group_by: cli
+            .group_by
+            .as_deref()
+            .and_then(system::grouping::GroupBy::parse),
     };
 
     // CPU percentages are deltas between two refreshes; sysinfo needs a

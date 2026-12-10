@@ -860,12 +860,12 @@ scraping a TUI.
 - [x] `--json` snapshot mode with versioned schema (`schema_version: 1`)
 - [x] `--top`, `--sort`, `--filter`, `--no-cmd` (secret-safe), `--sample-ms`
 - [x] `--watch` NDJSON stream (`--interval`, `--count`) so agents can observe over time
-- [ ] `treetop schema` prints the JSON Schema; schema file checked in and tested
-- [ ] App rollup (`--group-by app|user|tree`): merge helper processes into one entry (e.g. all browser renderers → "Firefox"); same grouping available in the TUI
-- [ ] Agent-aware rollup: recognise coding-agent trees (agent + spawned MCP servers, language servers, dev servers) and label them
-- [ ] `treetop mcp` (stdio MCP server), read-only tools: `snapshot`, `top`, `find`, `process_tree(pid)`, `process_detail(pid)`
-- [ ] TUI polish found in v0.2.1 testing: header and key bar at < 80 columns
-- [ ] Docs: "Using treetop with agents" (Claude Code, Codex, Cursor config snippets)
+- [x] `treetop schema` prints the JSON Schema (generated from the export types)
+- [x] App rollup (`--group-by app|user`): merge helper processes into one entry (e.g. all browser renderers → "Firefox"); same grouping available in the TUI
+- [x] Agent-aware rollup: recognise coding-agent trees (agent + spawned MCP servers, language servers, dev servers) and label them
+- [x] `treetop mcp` (stdio MCP server), read-only tools: `system_overview`, `top_processes`, `list_groups`, `find_processes`, `process_detail`, `process_tree`
+- [x] TUI polish found in v0.2.1 testing: header and key bar at < 80 columns
+- [x] Docs: "Using treetop with agents" (docs/AGENTS.md) (Claude Code, Codex, Cursor config snippets)
 
 ### v0.4 — "Agents can act, safely"
 Goal: an agent can fix a problem it found, within limits the user set.

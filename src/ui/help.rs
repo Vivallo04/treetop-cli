@@ -8,7 +8,14 @@ use crate::ui::theme::Theme;
 
 /// Renders a centered help overlay with all keybind → description pairs.
 pub fn render(frame: &mut Frame, area: Rect, entries: &[(String, &str)], theme: &Theme) {
-    let width = 40u16.min(area.width.saturating_sub(4));
+    // Fit the longest line: " {key:>8} " (10) + "  " + description, plus
+    // borders and one column of breathing room.
+    let longest = entries
+        .iter()
+        .map(|(_, desc)| 12 + desc.chars().count())
+        .max()
+        .unwrap_or(0) as u16;
+    let width = (longest + 3).max(40).min(area.width.saturating_sub(4));
     let height = (entries.len() as u16 + 2).min(area.height.saturating_sub(2)); // +2 for borders
 
     let overlay = centered_rect(width, height, area);
