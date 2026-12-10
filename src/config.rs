@@ -20,7 +20,7 @@ pub struct Config {
 pub struct AgentConfig {
     /// Allow agents to terminate/kill processes at all.
     pub allow_actions: bool,
-    /// Signals agents may send: "term" and/or "kill".
+    /// Actions agents may take: "term", "kill" and/or "renice".
     pub allowed_signals: Vec<String>,
     /// Executed agent actions allowed in any rolling 60 seconds.
     pub max_actions_per_minute: u32,
@@ -32,6 +32,8 @@ pub struct AgentConfig {
     pub protected: Vec<String>,
     /// Audit log path (JSON lines). Defaults to the user state directory.
     pub audit_log: Option<PathBuf>,
+    /// Let renice lower niceness (raise priority). Usually needs root too.
+    pub allow_priority_raise: bool,
 }
 
 impl Default for AgentConfig {
@@ -44,6 +46,7 @@ impl Default for AgentConfig {
             token_ttl_secs: 120,
             protected: Vec::new(),
             audit_log: None,
+            allow_priority_raise: false,
         }
     }
 }
@@ -57,6 +60,8 @@ pub struct GeneralConfig {
     pub sparkline_length: usize,
     pub color_support: String,
     pub default_sort: String,
+    /// Treemap tile size: memory, cpu, io or gpu.
+    pub size_metric: String,
 }
 
 impl Default for GeneralConfig {
@@ -68,6 +73,7 @@ impl Default for GeneralConfig {
             sparkline_length: 60,
             color_support: "auto".to_string(),
             default_sort: "memory".to_string(),
+            size_metric: "memory".to_string(),
         }
     }
 }
@@ -133,6 +139,7 @@ pub struct KeybindsConfig {
     pub refresh: String,
     pub toggle_group: String,
     pub toggle_activity: String,
+    pub cycle_metric: String,
 }
 
 impl Default for KeybindsConfig {
@@ -152,6 +159,7 @@ impl Default for KeybindsConfig {
             refresh: "r".to_string(),
             toggle_group: "g".to_string(),
             toggle_activity: "a".to_string(),
+            cycle_metric: "m".to_string(),
         }
     }
 }

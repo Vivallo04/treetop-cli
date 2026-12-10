@@ -10,6 +10,10 @@
 - Linux/macOS/Windows support
 - Treemap-based process visualization
 - Sort modes: memory, cpu, name
+- Size tiles by memory, CPU, disk I/O or GPU memory (`m`)
+- App, coding-agent and container views (`g`)
+- Listening ports per process (`treetop ports`, "what is on :3000?")
+- GPU memory per process (NVIDIA on Linux/Windows, AMD/Intel on Linux) and local LLM runtimes (ollama, llama.cpp, vLLM, LM Studio…)
 - Filtering, zoom in/out, and process detail panel
 - Multiple color modes (name, memory, cpu, user, group, mono)
 - Theme cycling (dark, vivid, light, colorblind)
@@ -83,27 +87,42 @@ treetop --json --sort cpu --top 5       # busiest processes
 treetop --json --filter node --no-cmd   # only matching processes, without command lines
 treetop --json | jq '.processes[0]'     # biggest process
 treetop --json --watch --interval-ms 5000 --top 5   # NDJSON stream, one snapshot per line
+treetop --json --sort io --top 5        # heaviest disk writers/readers right now
+treetop --json --group-by container     # one group per container, plus `host` (Linux)
+treetop ports                           # every listening socket with its process
+treetop ports --port 5173 --json        # who is on :5173? exit 1 if nobody
 ```
 
 | Flag | Meaning |
 |---|---|
 | `--top N` | Keep the first N processes after sorting |
-| `--sort memory\|cpu\|name` | Sort order (default `memory`) |
+| `--sort memory\|cpu\|name\|io\|gpu` | Sort order (default `memory`); `io` is the current disk read+write rate |
 | `--filter TEXT` | Case-insensitive match on name or command line |
 | `--no-cmd` | Omit command lines (they can contain tokens or other secrets) |
 | `--sample-ms MS` | CPU sampling window (default 500 ms); CPU usage needs two samples |
 | `--watch` | Keep sampling; print one compact snapshot per line (NDJSON) |
 | `--interval-ms MS` | With `--watch`: time between snapshots (default 2000 ms) |
 | `--count N` | With `--watch`: stop after N snapshots |
-| `--group-by app\|user` | Also emit rolled-up `groups`: apps with their helpers and coding agents with everything they spawned, or users |
+| `--group-by app\|user\|container` | Also emit rolled-up `groups`: apps with their helpers and coding agents with everything they spawned, users, or containers |
 
-The document has a `schema_version` (currently `1`); it changes only on breaking changes, and new fields may be added within a version. Top-level keys: `schema_version`, `treetop_version`, `timestamp_unix_ms`, `system` (memory, swap, CPU, load average, process count), `matched_process_count`, `truncated` and `processes`. Each process has `pid`, `ppid`, `name`, `command`, `memory_bytes`, `subtree_memory_bytes` (process plus descendants, what the treemap sizes by), `cpu_percent`, `state`, `user_id`, `group_name`, `priority`, `io_read_bytes`, `io_write_bytes` and `children`. Values the platform cannot provide are `null`. Each process also has `app`, `role` (`agent`, `mcp_server`, `language_server`, `dev_server` or `null`) and `agent_root_pid`.
+The document has a `schema_version` (currently `1`); it changes only on breaking changes, and new fields may be added within a version. Top-level keys: `schema_version`, `treetop_version`, `timestamp_unix_ms`, `system` (memory, swap, CPU, load average, process count), `matched_process_count`, `truncated` and `processes`. Each process has `pid`, `ppid`, `name`, `command`, `memory_bytes`, `subtree_memory_bytes` (process plus descendants, what the treemap sizes by), `cpu_percent`, `state`, `user_id`, `group_name`, `priority`, `io_read_bytes`, `io_write_bytes` and `children`. Values the platform cannot provide are `null`. Each process also has `app`, `role` (`agent`, `mcp_server`, `language_server`, `dev_server`, `llm_runtime` or `null`) and `agent_root_pid`.
+
+Since v0.5 each process also has:
+
+| Field | Linux | macOS | Windows |
+|---|---|---|---|
+| `listening_ports` (`[{port, protocol, address}]`) | yes | yes | yes |
+| `container` (`{runtime, id, name}`) | yes (docker, podman, kubernetes, lxc, nspawn) | `null`: containers run in a VM | `null`: containers run in a VM |
+| `gpu_memory_bytes` | NVIDIA (NVML), AMD/Intel (DRM fdinfo) | `null`: no per-process VRAM API; unified memory is in `memory_bytes` | NVIDIA (NVML) |
+| `io_rate_bytes_per_sec` | yes | yes | yes |
+
+Container names come from the Docker or Podman socket when it is reachable; otherwise the 12-character id is shown.
 
 `treetop schema` prints the JSON Schema for this document.
 
 ### MCP server
 
-`treetop mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio. Inspection tools are read-only (`system_overview`, `top_processes`, `list_groups`, `find_processes`, `process_detail`, `process_tree`, `diagnose`, `recent_actions`); `plan_action` and `execute_action` stop processes only through a dry run and confirmation token, and only if you enable agent actions (see below). For example, in Claude Code:
+`treetop mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio. Inspection tools are read-only (`system_overview`, `top_processes`, `list_groups`, `find_processes`, `process_detail`, `process_tree`, `find_port`, `diagnose`, `recent_actions`); `plan_action` and `execute_action` stop or renice processes only through a dry run and confirmation token, and only if you enable agent actions (see below). For example, in Claude Code:
 
 ```bash
 claude mcp add treetop -- treetop mcp
@@ -120,15 +139,19 @@ treetop wait --until 'mem<70%' --timeout-ms 120000   # exit 0 when met, 124 on t
 treetop wait --until gone:4242            # until a process exits
 treetop kill 4242 --tree                  # dry run: targets, memory freed, a token
 treetop kill 4242 --tree --confirm tt-…   # execute (needs allow_actions = true)
+treetop renice 4242 --nice 10             # dry run: lower a build's priority instead of killing it
 treetop actions                           # audit log of plans and executions
 ```
+
+`diagnose` also reports duplicate dev servers with their ports, containers using a lot of memory (with the `docker stop` to use instead of killing processes), and local LLM runtimes holding a model in memory while idle.
 
 `treetop kill` never acts without a dry run first, never touches system processes or the process tree of whoever called it, and never escalates `term` to `kill`. Agent actions are off until you turn them on:
 
 ```toml
 [agent]
 allow_actions = true            # default false: dry runs only
-allowed_signals = ["term"]      # add "kill" to allow force-kill
+allowed_signals = ["term"]      # add "kill" to allow force-kill, "renice" to allow renice
+allow_priority_raise = false    # renice may only lower priority unless true
 max_actions_per_minute = 5
 require_confirmation = true     # executing needs the dry-run token
 token_ttl_secs = 120
@@ -145,7 +168,8 @@ Default keybinds:
 - `k` / `K`: kill / force kill selected process
 - `c`: cycle color mode
 - `t`: cycle theme
-- `g`: toggle app view (helpers merged into apps, coding agents with their child processes)
+- `g`: cycle view: processes, apps (helpers merged into apps, coding agents with their child processes), containers (when any are running)
+- `m`: cycle what tile size means: memory, CPU, disk I/O, GPU memory (when reported)
 - `a`: agent activity & health (findings, plans awaiting confirmation, recent actions)
 - `d`: toggle detail panel
 - `s`: cycle sort mode (memory/cpu/name)
@@ -167,6 +191,7 @@ show_detail_panel = false
 sparkline_length = 60
 color_support = "auto"           # auto | truecolor | 256 | mono
 default_sort = "memory"          # memory | cpu | name
+size_metric = "memory"           # memory | cpu | io | gpu
 
 [treemap]
 min_rect_width = 6
@@ -195,6 +220,9 @@ zoom_out = "Esc"
 help = "?"
 cycle_sort = "s"
 refresh = "r"
+toggle_group = "g"
+toggle_activity = "a"
+cycle_metric = "m"
 ```
 
 ## Development

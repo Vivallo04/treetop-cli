@@ -56,6 +56,19 @@ pub struct ProcessInfo {
     pub group_name: Option<String>,
     pub priority: Option<i32>,
     pub io_stats: Option<IoStats>,
+    /// v0.5 extras: ports, container, GPU memory, I/O rate.
+    pub extras: ProcessExtras,
+}
+
+/// Data that comes from system-wide scans rather than per-process reads.
+#[derive(Clone, Debug, Default)]
+pub struct ProcessExtras {
+    pub listening_ports: Vec<crate::system::ports::ListenPort>,
+    pub container: Option<crate::system::containers::ContainerInfo>,
+    /// Dedicated GPU memory, where the platform reports it.
+    pub gpu_memory_bytes: Option<u64>,
+    /// Disk read + write bytes per second since the previous refresh.
+    pub io_rate_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +113,12 @@ impl ProcessTree {
     /// form cycles (PID reuse can make a recorded parent a descendant). A
     /// back-edge into a node still being visited contributes nothing.
     pub fn all_subtree_sizes(&self) -> HashMap<u32, u64> {
+        self.all_subtree_values(|p| p.memory_bytes)
+    }
+
+    /// Like [`all_subtree_sizes`](Self::all_subtree_sizes) for any per-process
+    /// value (CPU, I/O rate, GPU memory).
+    pub fn all_subtree_values(&self, value: impl Fn(&ProcessInfo) -> u64) -> HashMap<u32, u64> {
         const VISITING: u8 = 1;
         const DONE: u8 = 2;
 
@@ -123,7 +142,7 @@ impl ProcessTree {
                         .filter(|c| state.get(c) == Some(&DONE))
                         .filter_map(|c| sizes.get(c))
                         .sum();
-                    sizes.insert(pid, proc.memory_bytes + children_sum);
+                    sizes.insert(pid, value(proc) + children_sum);
                     state.insert(pid, DONE);
                     continue;
                 }
@@ -162,6 +181,7 @@ mod tests {
             group_name: None,
             priority: None,
             io_stats: None,
+            extras: Default::default(),
         }
     }
 
@@ -221,6 +241,7 @@ mod tests {
                 group_name: None,
                 priority: None,
                 io_stats: None,
+                extras: Default::default(),
             },
             ProcessInfo {
                 pid: 2,
@@ -236,6 +257,7 @@ mod tests {
                 group_name: None,
                 priority: None,
                 io_stats: None,
+                extras: Default::default(),
             },
             ProcessInfo {
                 pid: 3,
@@ -251,6 +273,7 @@ mod tests {
                 group_name: None,
                 priority: None,
                 io_stats: None,
+                extras: Default::default(),
             },
             ProcessInfo {
                 pid: 4,
@@ -266,6 +289,7 @@ mod tests {
                 group_name: None,
                 priority: None,
                 io_stats: None,
+                extras: Default::default(),
             },
         ];
         build_process_tree_from_flat(processes)
@@ -279,6 +303,18 @@ mod tests {
         assert_eq!(sizes[&2], 75);
         assert_eq!(sizes[&3], 50);
         assert_eq!(sizes[&4], 25);
+    }
+
+    #[test]
+    fn all_subtree_values_uses_the_given_metric() {
+        let tree = build_tree();
+        // One unit per process: a subtree's value is its process count.
+        let counts = tree.all_subtree_values(|_| 1);
+        assert_eq!(counts[&1], 4);
+        assert_eq!(counts[&2], 2);
+        assert_eq!(counts[&4], 1);
+        let none = tree.all_subtree_values(|_| 0);
+        assert!(none.values().all(|&v| v == 0));
     }
 
     #[test]

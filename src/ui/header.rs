@@ -45,7 +45,7 @@ pub fn render(
     border_style: BorderStyle,
     breadcrumbs: &[(u32, String)],
     cpu_history: &VecDeque<u64>,
-    group_view: bool,
+    badges: &[&str],
 ) {
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
@@ -65,7 +65,7 @@ pub fn render(
         theme,
         border_style,
         breadcrumbs,
-        group_view,
+        badges,
     );
     render_ram_gauge(frame, chunks[1], snapshot, theme, border_style);
     render_swap_gauge(frame, chunks[2], snapshot, theme, border_style);
@@ -81,7 +81,7 @@ fn render_branding(
     theme: &Theme,
     border_style: BorderStyle,
     breadcrumbs: &[(u32, String)],
-    group_view: bool,
+    badges: &[&str],
 ) {
     let block = card_block(" TREETOP ", theme, border_style);
 
@@ -96,10 +96,10 @@ fn render_branding(
             .add_modifier(Modifier::BOLD),
     )];
 
-    if group_view {
+    for badge in badges {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(
-            " apps ",
+            format!(" {badge} "),
             Style::default()
                 .fg(theme.header_accent_fg)
                 .bg(theme.accent_mauve)

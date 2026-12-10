@@ -25,7 +25,9 @@ use serde::{Deserialize, Serialize};
 use sysinfo::{Signal, System};
 
 use crate::config::AgentConfig;
-use crate::system::kill::{KillResult, kill_process, process_start_id};
+use crate::system::kill::{
+    KillResult, current_niceness, kill_process, process_start_id, set_niceness,
+};
 use crate::system::process::ProcessTree;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -35,6 +37,8 @@ pub enum ActionKind {
     Terminate,
     /// Force the process to stop (SIGKILL).
     Kill,
+    /// Change scheduling niceness (-20..=19; higher is lower priority).
+    Renice(i8),
 }
 
 impl ActionKind {
@@ -50,14 +54,21 @@ impl ActionKind {
         match self {
             Self::Terminate => "term",
             Self::Kill => "kill",
+            Self::Renice(_) => "renice",
         }
     }
 
-    fn signal(self) -> Signal {
+    /// What a plan would do, for humans: "terminate", "renice to 10".
+    pub fn describe(self) -> String {
         match self {
-            Self::Terminate => Signal::Term,
-            Self::Kill => Signal::Kill,
+            Self::Terminate => "terminate".into(),
+            Self::Kill => "force-kill".into(),
+            Self::Renice(n) => format!("renice to {n}"),
         }
+    }
+
+    fn frees_memory(self) -> bool {
+        !matches!(self, Self::Renice(_))
     }
 }
 
@@ -75,6 +86,12 @@ pub struct Target {
     pub pid: u32,
     pub name: String,
     pub memory_bytes: u64,
+    /// Container the process runs in (Linux), by name or short id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// Current niceness, for renice plans, where it can be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nice: Option<i32>,
     #[serde(skip)]
     pub start_time: u64,
 }
@@ -95,8 +112,12 @@ pub struct ActionPlan {
     pub targets: Vec<Target>,
     /// Processes in scope that will not be touched, and why.
     pub blocked: Vec<Blocked>,
-    /// Resident memory of the targets: an upper bound on what is freed.
+    /// Resident memory of the targets: an upper bound on what is freed
+    /// (0 for renice).
     pub memory_freed_bytes: u64,
+    /// Advice for the caller, e.g. a better way to stop a container.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Whether policy currently allows executing this plan.
     pub allowed: bool,
     /// Why execution is not allowed, when `allowed` is false.
@@ -303,6 +324,10 @@ pub fn plan(
             pid,
             name: p.name.clone(),
             memory_bytes: p.memory_bytes,
+            container: p.extras.container.as_ref().map(|c| c.label()),
+            nice: matches!(action, ActionKind::Renice(_))
+                .then(|| current_niceness(pid))
+                .flatten(),
             start_time,
         });
     }
@@ -319,7 +344,48 @@ pub fn plan(
         )));
     }
 
-    let policy_error = policy_check(guard.policy, action);
+    if let ActionKind::Renice(n) = action
+        && !(-20..=19).contains(&n)
+    {
+        return Err(ActionError::Policy(format!(
+            "nice {n} is out of range (-20..=19)"
+        )));
+    }
+    let policy_error = policy_check(guard.policy, action).or_else(|| {
+        let ActionKind::Renice(n) = action else {
+            return None;
+        };
+        if guard.policy.allow_priority_raise {
+            return None;
+        }
+        // Lowering niceness raises priority: refused unless configured.
+        let raised: Vec<String> = targets
+            .iter()
+            .filter(|t| i32::from(n) < t.nice.unwrap_or(0))
+            .map(|t| format!("{} [{}] is at nice {}", t.name, t.pid, t.nice.unwrap_or(0)))
+            .collect();
+        (!raised.is_empty()).then(|| {
+            format!(
+                "nice {n} would raise priority ({}); set `allow_priority_raise = true` under [agent]",
+                raised.join(", ")
+            )
+        })
+    });
+    let mut containers: Vec<&str> = targets
+        .iter()
+        .filter_map(|t| t.container.as_deref())
+        .collect();
+    containers.sort_unstable();
+    containers.dedup();
+    let notes: Vec<String> = containers
+        .iter()
+        .filter(|_| action.frees_memory())
+        .map(|c| {
+            format!(
+                "targets run in container {c}; stopping it with its runtime (e.g. `docker stop {c}`) is cleaner than killing its processes"
+            )
+        })
+        .collect();
     let expires_at_unix = now_unix() + guard.policy.token_ttl_secs;
     let token = (!targets.is_empty()).then(|| {
         make_token(
@@ -335,9 +401,14 @@ pub fn plan(
         action,
         root_pid,
         include_children,
-        memory_freed_bytes: targets.iter().map(|t| t.memory_bytes).sum(),
+        memory_freed_bytes: if action.frees_memory() {
+            targets.iter().map(|t| t.memory_bytes).sum()
+        } else {
+            0
+        },
         targets,
         blocked,
+        notes,
         allowed: policy_error.is_none(),
         policy_error,
         token,
@@ -420,6 +491,11 @@ pub fn execute(
     // Re-plan against the live system: targets must be exactly what was
     // confirmed, including each process's start time (no PID reuse).
     let fresh = plan(guard, sys, root_pid, action, include_children, secret)?;
+    // Every refusal the plan reports (e.g. a renice that would raise
+    // priority) must also stop execution, token or not.
+    if let Some(err) = &fresh.policy_error {
+        return Err(ActionError::Policy(err.clone()));
+    }
     if guard.policy.require_confirmation {
         let token = token.ok_or_else(|| {
             ActionError::Token("a confirmation token from a dry run is required".into())
@@ -456,12 +532,24 @@ pub fn execute(
     let mut outcomes = Vec::new();
     let mut freed = 0;
     for t in &fresh.targets {
-        let (ok, message) = match kill_process(sys, t.pid, action.signal()) {
-            KillResult::Success(pid, sig) => (true, format!("sent {sig} to {pid}")),
-            KillResult::Failed(e) => (false, e),
-            KillResult::NotFound(pid) => (false, format!("pid {pid} already exited")),
+        let signal = match action {
+            ActionKind::Terminate => Some(Signal::Term),
+            ActionKind::Kill => Some(Signal::Kill),
+            ActionKind::Renice(_) => None,
         };
-        if ok {
+        let (ok, message) = match (action, signal) {
+            (ActionKind::Renice(n), _) => match set_niceness(t.pid, n) {
+                Ok(m) => (true, m),
+                Err(e) => (false, e),
+            },
+            (_, Some(sig)) => match kill_process(sys, t.pid, sig) {
+                KillResult::Success(pid, sig) => (true, format!("sent {sig} to {pid}")),
+                KillResult::Failed(e) => (false, e),
+                KillResult::NotFound(pid) => (false, format!("pid {pid} already exited")),
+            },
+            (_, None) => unreachable!("every non-renice action has a signal"),
+        };
+        if ok && action.frees_memory() {
             freed += t.memory_bytes;
         }
         outcomes.push(TargetOutcome {
@@ -719,6 +807,7 @@ mod tests {
             group_name: None,
             priority: None,
             io_stats: None,
+            extras: Default::default(),
         }
     }
 
@@ -771,6 +860,154 @@ mod tests {
         assert_eq!(plan.memory_freed_bytes, 450);
         assert!(plan.allowed);
         assert!(plan.token.as_deref().unwrap().starts_with("tt-"));
+    }
+
+    #[test]
+    fn renice_needs_permission_and_only_lowers_priority_by_default() {
+        // A PID no OS hands out, so the current niceness is unknown (0).
+        const GHOST: u32 = 3_999_999;
+        let t = build_process_tree_from_flat(vec![p(1, 0, "init", 1), p(GHOST, 1, "worker", 10)]);
+        let sys = System::new();
+        let mut pol = allow_all();
+
+        let plan5 = plan(
+            &guard(&t, &pol),
+            &sys,
+            GHOST,
+            ActionKind::Renice(5),
+            false,
+            b"k",
+        )
+        .unwrap();
+        assert!(plan5.policy_error.unwrap().contains("renice"));
+
+        pol.allowed_signals.push("renice".into());
+        let plan5 = plan(
+            &guard(&t, &pol),
+            &sys,
+            GHOST,
+            ActionKind::Renice(5),
+            false,
+            b"k",
+        )
+        .unwrap();
+        assert!(plan5.allowed, "{:?}", plan5.policy_error);
+        assert_eq!(plan5.memory_freed_bytes, 0, "renice frees nothing");
+
+        let raise = plan(
+            &guard(&t, &pol),
+            &sys,
+            GHOST,
+            ActionKind::Renice(-5),
+            false,
+            b"k",
+        )
+        .unwrap();
+        assert!(raise.policy_error.unwrap().contains("allow_priority_raise"));
+        pol.allow_priority_raise = true;
+        let raise = plan(
+            &guard(&t, &pol),
+            &sys,
+            GHOST,
+            ActionKind::Renice(-5),
+            false,
+            b"k",
+        )
+        .unwrap();
+        assert!(raise.allowed);
+
+        assert!(matches!(
+            plan(
+                &guard(&t, &pol),
+                &sys,
+                GHOST,
+                ActionKind::Renice(40),
+                false,
+                b"k"
+            ),
+            Err(ActionError::Policy(_))
+        ));
+        // Tokens differ per niceness, so a plan for 5 cannot run as 10.
+        let a = plan(
+            &guard(&t, &pol),
+            &sys,
+            GHOST,
+            ActionKind::Renice(5),
+            false,
+            b"k",
+        )
+        .unwrap();
+        let b = plan(
+            &guard(&t, &pol),
+            &sys,
+            GHOST,
+            ActionKind::Renice(10),
+            false,
+            b"k",
+        )
+        .unwrap();
+        assert_ne!(a.token, b.token);
+    }
+
+    #[test]
+    fn execute_refuses_a_priority_raise_even_with_its_token() {
+        const GHOST: u32 = 3_999_998;
+        let t = build_process_tree_from_flat(vec![p(1, 0, "init", 1), p(GHOST, 1, "w", 10)]);
+        let sys = System::new();
+        let mut pol = allow_all();
+        pol.allowed_signals.push("renice".into());
+        let g = guard(&t, &pol);
+        let action = ActionKind::Renice(-5);
+        let plan = plan(&g, &sys, GHOST, action, false, b"k").unwrap();
+        assert!(!plan.allowed);
+        let dir = std::env::temp_dir().join(format!("tt-raise-{}", std::process::id()));
+        let audit = AuditLog {
+            path: dir.join("audit.jsonl"),
+        };
+        let r = execute(
+            &g,
+            &sys,
+            GHOST,
+            action,
+            false,
+            plan.token.as_deref(),
+            b"k",
+            &audit,
+            Actor::Cli,
+        );
+        assert!(
+            matches!(&r, Err(ActionError::Policy(m)) if m.contains("allow_priority_raise")),
+            "{r:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn container_targets_get_a_note() {
+        let mut web = p(500, 1, "nginx", 40);
+        web.extras.container = Some(crate::system::containers::ContainerInfo {
+            runtime: "docker",
+            id: "0123456789abcdef".into(),
+            name: Some("web".into()),
+        });
+        let t = build_process_tree_from_flat(vec![p(1, 0, "init", 1), web]);
+        let pol = allow_all();
+        let sys = System::new();
+        let plan = plan(
+            &guard(&t, &pol),
+            &sys,
+            500,
+            ActionKind::Terminate,
+            false,
+            b"k",
+        )
+        .unwrap();
+        assert_eq!(plan.targets[0].container.as_deref(), Some("web"));
+        assert!(
+            plan.notes[0].contains("docker stop web"),
+            "{:?}",
+            plan.notes
+        );
     }
 
     #[test]
@@ -830,6 +1067,8 @@ mod tests {
             pid: 5,
             name: "x".into(),
             memory_bytes: 1,
+            container: None,
+            nice: None,
             start_time: 100,
         }];
         let a = make_token(b"k", ActionKind::Terminate, 5, false, &targets, 99);

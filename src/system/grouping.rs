@@ -19,6 +19,8 @@ use super::process::{ProcessInfo, ProcessTree};
 pub enum GroupBy {
     App,
     User,
+    /// Container (Linux); processes outside containers group as `host`.
+    Container,
 }
 
 impl GroupBy {
@@ -26,6 +28,7 @@ impl GroupBy {
         match s.to_ascii_lowercase().as_str() {
             "app" => Some(Self::App),
             "user" => Some(Self::User),
+            "container" => Some(Self::Container),
             _ => None,
         }
     }
@@ -37,6 +40,9 @@ pub enum GroupKind {
     App,
     Agent,
     User,
+    Container,
+    /// Everything not in a container (under `--group-by container`).
+    Host,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, schemars::JsonSchema)]
@@ -50,7 +56,34 @@ pub enum ProcessRole {
     LanguageServer,
     /// A local development server (vite, next dev, webpack, …).
     DevServer,
+    /// A local LLM runtime (ollama, llama.cpp server, vLLM, LM Studio, …).
+    LlmRuntime,
 }
+
+/// Executable basenames of local LLM runtimes (prefix match).
+const LLM_RUNTIME_BINARIES: &[&str] = &[
+    "ollama",
+    "llama-server",
+    "llama-cli",
+    "llama-cpp",
+    "llamafile",
+    "koboldcpp",
+    "local-ai",
+    "localai",
+    "lms",
+    "lm studio",
+    "lm-studio",
+    "text-generation-launcher",
+];
+
+/// Module or script markers for Python-hosted runtimes, matched in the
+/// executable and its first arguments only.
+const LLM_RUNTIME_MARKERS: &[&str] = &[
+    "vllm",
+    "mlx_lm",
+    "text-generation-webui",
+    "llama_cpp.server",
+];
 
 /// Known coding agents: (id, display label, matcher on lowercase name/command).
 struct AgentSpec {
@@ -231,6 +264,14 @@ pub fn group_of(
                 format!("user {uid}"),
             )
         }
+        GroupBy::Container => match &p.extras.container {
+            Some(c) => (
+                format!("container:{}", c.id),
+                GroupKind::Container,
+                format!("{} ({})", c.label(), c.runtime),
+            ),
+            None => ("host".into(), GroupKind::Host, "host".into()),
+        },
         GroupBy::App => {
             if let Some(root) = class.agent_root {
                 let id = classes
@@ -318,6 +359,22 @@ fn detect_role(p: &ProcessInfo) -> Option<ProcessRole> {
         });
     if is_mcp {
         return Some(ProcessRole::McpServer);
+    }
+    // Runtime binaries count only as the process itself (name or argv0),
+    // never as an argument (`grep -r llama-server .`).
+    let is_llm = basenames.iter().take(2).any(|b| {
+        let b = strip_exe(b);
+        LLM_RUNTIME_BINARIES
+            .iter()
+            .any(|m| b == *m || b.starts_with(&format!("{m}_")) || b.starts_with(&format!("{m}-")))
+    }) || head.iter().any(|t| {
+        LLM_RUNTIME_MARKERS.iter().any(|m| {
+            let base = t.rsplit(['/', '\\']).next().unwrap_or(t);
+            base == *m || base.starts_with(&format!("{m}.")) || t.contains(&format!("/{m}/"))
+        })
+    });
+    if is_llm {
+        return Some(ProcessRole::LlmRuntime);
     }
     if LANGUAGE_SERVER_MARKERS.iter().any(|m| head_str.contains(m)) {
         return Some(ProcessRole::LanguageServer);
@@ -413,6 +470,7 @@ mod tests {
             group_name: None,
             priority: None,
             io_stats: None,
+            extras: Default::default(),
         }
     }
 
@@ -568,6 +626,76 @@ mod tests {
         for (name, cmd) in no {
             assert_eq!(detect_role(&p(1, 0, name, cmd, 1)), None, "{cmd}");
         }
+    }
+
+    #[test]
+    fn llm_runtimes_are_recognised() {
+        let yes = [
+            ("ollama", "/usr/local/bin/ollama serve"),
+            (
+                "ollama_llama_se",
+                "/usr/lib/ollama/runners/ollama_llama_server --model x",
+            ),
+            ("llama-server", "llama-server -m model.gguf --port 8080"),
+            (
+                "python3",
+                "python3 -m vllm.entrypoints.openai.api_server --model m",
+            ),
+            ("vllm", "vllm serve meta-llama/Llama-3-8B"),
+            ("python", "python -m mlx_lm.server --model m"),
+            ("python", "python /home/u/text-generation-webui/server.py"),
+            (
+                "LM Studio",
+                "/Applications/LM Studio.app/Contents/MacOS/LM Studio",
+            ),
+            ("ollama.exe", "C:\\Program Files\\Ollama\\ollama.exe serve"),
+        ];
+        for (name, cmd) in yes {
+            assert_eq!(
+                detect_role(&p(1, 0, name, cmd, 1)),
+                Some(ProcessRole::LlmRuntime),
+                "{cmd}"
+            );
+        }
+        let no = [
+            ("vim", "vim vllm-notes.md"),
+            ("bash", "bash -c ollama serve"),
+            ("python3", "python3 benchmark.py --compare ollama"),
+            ("grep", "grep -r llama-server ."),
+        ];
+        for (name, cmd) in no {
+            assert_ne!(
+                detect_role(&p(1, 0, name, cmd, 1)),
+                Some(ProcessRole::LlmRuntime),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn container_grouping_separates_host() {
+        use crate::system::containers::ContainerInfo;
+        let mut a = p(10, 1, "nginx", "nginx", 5);
+        a.extras.container = Some(ContainerInfo {
+            runtime: "docker",
+            id: "4f1c2a3b4c5d6e7f".into(),
+            name: Some("web".into()),
+        });
+        let h = p(11, 1, "bash", "bash", 1);
+        let tree =
+            build_process_tree_from_flat(vec![p(1, 0, "init", "init", 1), a.clone(), h.clone()]);
+        let classes = classify(&tree);
+        let ga = group_of(&a, &classes[&10], &classes, GroupBy::Container);
+        assert_eq!(
+            ga,
+            (
+                "container:4f1c2a3b4c5d6e7f".into(),
+                GroupKind::Container,
+                "web (docker)".into()
+            )
+        );
+        let gh = group_of(&h, &classes[&11], &classes, GroupBy::Container);
+        assert_eq!(gh.1, GroupKind::Host);
     }
 
     #[test]

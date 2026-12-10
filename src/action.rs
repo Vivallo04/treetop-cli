@@ -27,6 +27,7 @@ pub enum Action {
     ZoomOut,
     ToggleGroupView,
     ToggleActivity,
+    CycleMetric,
     SelectAt(u16, u16),
     None,
 }

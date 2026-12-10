@@ -222,6 +222,7 @@ mod tests {
             group_name: None,
             priority: None,
             io_stats: None,
+            extras: Default::default(),
         };
         SystemSnapshot {
             cpu_usage_percent: 35.0,

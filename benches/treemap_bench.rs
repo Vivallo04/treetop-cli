@@ -40,6 +40,7 @@ fn make_processes(n: usize) -> Vec<ProcessInfo> {
                 group_name: None,
                 priority: None,
                 io_stats: None,
+                extras: Default::default(),
             }
         })
         .collect()

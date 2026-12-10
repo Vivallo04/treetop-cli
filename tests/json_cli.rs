@@ -173,7 +173,7 @@ fn mcp_server_handles_a_full_session_over_stdio() {
     send(serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
     let tools = recv();
     assert_eq!(tools["id"], 2, "notification must not produce a response");
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 11);
 
     send(
         serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -202,4 +202,30 @@ fn mcp_server_handles_a_full_session_over_stdio() {
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success(), "server should exit cleanly on EOF");
+}
+
+#[test]
+fn json_output_tolerates_a_reader_that_stops_early() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    // The pretty snapshot is larger than a pipe buffer; close after one line
+    // as `| head -1` would.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_treetop"))
+        .args(["--json", "--sample-ms", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    assert_eq!(first.trim(), "{");
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

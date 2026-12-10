@@ -41,6 +41,7 @@ pub struct ResolvedKeybinds {
     pub refresh: KeyCode,
     pub toggle_group: KeyCode,
     pub toggle_activity: KeyCode,
+    pub cycle_metric: KeyCode,
 }
 
 impl ResolvedKeybinds {
@@ -60,6 +61,7 @@ impl ResolvedKeybinds {
             refresh: parse_key(&kb.refresh).unwrap_or(KeyCode::Char('r')),
             toggle_group: parse_key(&kb.toggle_group).unwrap_or(KeyCode::Char('g')),
             toggle_activity: parse_key(&kb.toggle_activity).unwrap_or(KeyCode::Char('a')),
+            cycle_metric: parse_key(&kb.cycle_metric).unwrap_or(KeyCode::Char('m')),
         }
     }
 
@@ -80,9 +82,13 @@ impl ResolvedKeybinds {
             (key_label(self.refresh), "Refresh data"),
             (
                 key_label(self.toggle_group),
-                "Toggle app view (apps + agents)",
+                "Cycle view: processes / apps / containers",
             ),
             (key_label(self.toggle_activity), "Agent activity & health"),
+            (
+                key_label(self.cycle_metric),
+                "Size by: memory / cpu / disk i/o / gpu",
+            ),
         ];
         entries.push(("↑↓←→".to_string(), "Navigate"));
         entries.push(("Ctrl+C".to_string(), "Quit (always)"));
@@ -100,6 +106,89 @@ fn key_label(code: KeyCode) -> String {
         KeyCode::Backspace => "Bksp".to_string(),
         KeyCode::Delete => "Del".to_string(),
         _ => "?".to_string(),
+    }
+}
+
+/// What tile area represents in the treemap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SizeMetric {
+    #[default]
+    Memory,
+    Cpu,
+    /// Disk read + write bytes per second.
+    Io,
+    /// Dedicated GPU memory.
+    Gpu,
+}
+
+impl SizeMetric {
+    pub fn from_str_config(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "cpu" => Self::Cpu,
+            "io" => Self::Io,
+            "gpu" => Self::Gpu,
+            _ => Self::Memory,
+        }
+    }
+
+    /// Next metric; GPU is offered only when some process reports it.
+    pub fn next(self, gpu_available: bool) -> Self {
+        match self {
+            Self::Memory => Self::Cpu,
+            Self::Cpu => Self::Io,
+            Self::Io if gpu_available => Self::Gpu,
+            Self::Io | Self::Gpu => Self::Memory,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Cpu => "cpu",
+            Self::Io => "disk i/o",
+            Self::Gpu => "gpu mem",
+        }
+    }
+
+    /// Size value of one process (CPU is percent × 100).
+    pub fn value(self, p: &crate::system::process::ProcessInfo) -> u64 {
+        match self {
+            Self::Memory => p.memory_bytes,
+            Self::Cpu => (p.cpu_percent.max(0.0) * 100.0) as u64,
+            Self::Io => p.extras.io_rate_bytes.unwrap_or(0),
+            Self::Gpu => p.extras.gpu_memory_bytes.unwrap_or(0),
+        }
+    }
+
+    /// Human form of a [`value`](Self::value).
+    pub fn format(self, v: u64) -> String {
+        match self {
+            Self::Memory => format_bytes(v),
+            Self::Cpu => format!("{:.1}% CPU", v as f64 / 100.0),
+            Self::Io => format!("{}/s", format_bytes(v)),
+            Self::Gpu => format!("{} VRAM", format_bytes(v)),
+        }
+    }
+}
+
+/// What a treemap tile stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewMode {
+    #[default]
+    Processes,
+    /// Helpers merged into apps, agents with their children.
+    Apps,
+    /// One tile per container (Linux) plus `host`.
+    Containers,
+}
+
+impl ViewMode {
+    pub fn badge(self) -> Option<&'static str> {
+        match self {
+            Self::Processes => None,
+            Self::Apps => Some("apps"),
+            Self::Containers => Some("containers"),
+        }
     }
 }
 
@@ -171,6 +260,10 @@ pub struct App {
     pub keybinds: ResolvedKeybinds,
     /// App view: helpers merged into their app, agents with their children.
     pub group_view: bool,
+    /// Which grouped view `group_view` shows.
+    pub view: ViewMode,
+    /// What tile area represents.
+    pub metric: SizeMetric,
     /// Where kills are recorded; None disables auditing (tests).
     pub audit: Option<AuditLog>,
     pub agent_actions_enabled: bool,
@@ -244,6 +337,8 @@ impl App {
             sort_mode,
             keybinds,
             group_view: false,
+            view: ViewMode::Processes,
+            metric: SizeMetric::from_str_config(&config.general.size_metric),
             audit,
             agent_actions_enabled,
             activity: None,
@@ -296,8 +391,7 @@ impl App {
         }
         self.cpu_history.push_back(cpu_val);
 
-        // Recompute subtree sizes
-        self.subtree_sizes = self.snapshot.process_tree.all_subtree_sizes();
+        self.recompute_subtree_sizes();
 
         // Record history for all processes
         for p in self.snapshot.process_tree.processes.values() {
@@ -324,15 +418,61 @@ impl App {
         }
     }
 
-    /// Treemap items for app view: one tile per app/agent group, keyed by
-    /// the group's largest process, labelled with the member count.
-    fn group_items(&self, filter_lower: &str) -> Vec<TreemapItem> {
+    /// Recompute subtree totals for the current size metric.
+    fn recompute_subtree_sizes(&mut self) {
+        let metric = self.metric;
+        self.subtree_sizes = self
+            .snapshot
+            .process_tree
+            .all_subtree_values(|p| metric.value(p));
+    }
+
+    fn has_containers(&self) -> bool {
+        self.snapshot
+            .process_tree
+            .processes
+            .values()
+            .any(|p| p.extras.container.is_some())
+    }
+
+    /// Header badges: the grouped view and a non-memory size metric.
+    pub fn header_badges(&self) -> Vec<&'static str> {
+        let mut badges: Vec<&'static str> = self.view.badge().into_iter().collect();
+        match self.metric {
+            SizeMetric::Memory => {}
+            SizeMetric::Cpu => badges.push("size: cpu"),
+            SizeMetric::Io => badges.push("size: i/o"),
+            SizeMetric::Gpu => badges.push("size: gpu"),
+        }
+        badges
+    }
+
+    /// Short name of the view `g` switches to, for the status bar.
+    pub fn next_view_label(&self) -> &'static str {
+        match self.view {
+            ViewMode::Processes => "Apps",
+            ViewMode::Apps if self.has_containers() => "Ctrs",
+            _ => "Procs",
+        }
+    }
+
+    /// Treemap items for the grouped views, with each group's key: one tile
+    /// per app/agent (or container) group, keyed by the group's largest
+    /// process and labelled with the member count.
+    fn group_items(&self, filter_lower: &str) -> Vec<(String, TreemapItem)> {
         use crate::system::grouping::{self, GroupBy};
+        let by = if self.view == ViewMode::Containers {
+            GroupBy::Container
+        } else {
+            GroupBy::App
+        };
+        let metric = self.metric;
         let tree = &self.snapshot.process_tree;
         let classes = grouping::classify(tree);
         let mut groups: HashMap<String, (String, u64, usize, u32, u64)> = HashMap::new();
         for p in tree.processes.values() {
-            if p.memory_bytes == 0
+            let v = metric.value(p);
+            if v == 0
                 || !(filter_lower.is_empty()
                     || p.name.to_lowercase().contains(filter_lower)
                     || p.command.to_lowercase().contains(filter_lower))
@@ -342,25 +482,28 @@ impl App {
             let Some(class) = classes.get(&p.pid) else {
                 continue;
             };
-            let (key, _, label) = grouping::group_of(p, class, &classes, GroupBy::App);
+            let (key, _, label) = grouping::group_of(p, class, &classes, by);
             let entry = groups.entry(key).or_insert((label, 0, 0, p.pid, 0));
-            entry.1 += p.memory_bytes;
+            entry.1 += v;
             entry.2 += 1;
-            if p.memory_bytes > entry.4 {
+            if v > entry.4 {
                 entry.3 = p.pid;
-                entry.4 = p.memory_bytes;
+                entry.4 = v;
             }
         }
         groups
-            .into_values()
-            .map(|(label, value, count, top_pid, _)| TreemapItem {
-                pid: top_pid,
-                label: if count > 1 {
-                    format!("{label} ×{count}")
-                } else {
-                    label
-                },
-                value,
+            .into_iter()
+            .map(|(key, (label, value, count, top_pid, _))| {
+                let item = TreemapItem {
+                    pid: top_pid,
+                    label: if count > 1 {
+                        format!("{label} ×{count}")
+                    } else {
+                        label
+                    },
+                    value,
+                };
+                (key, item)
             })
             .collect()
     }
@@ -391,6 +534,7 @@ impl App {
         });
 
         let subtree = &self.subtree_sizes;
+        let metric = self.metric;
 
         #[cfg(feature = "perf-tracing")]
         let _build_items_span = tracing::debug_span!("app.compute_layout.build_items").entered();
@@ -400,7 +544,7 @@ impl App {
                 .iter()
                 .filter_map(|pid| self.snapshot.process_tree.processes.get(pid))
                 .filter(|p| {
-                    let sz = subtree.get(&p.pid).copied().unwrap_or(p.memory_bytes);
+                    let sz = subtree.get(&p.pid).copied().unwrap_or(metric.value(p));
                     sz > 0
                         && (filter_lower.is_empty()
                             || p.name.to_lowercase().contains(&filter_lower)
@@ -409,7 +553,7 @@ impl App {
                 .map(|p| TreemapItem {
                     pid: p.pid,
                     label: p.name.clone(),
-                    value: subtree.get(&p.pid).copied().unwrap_or(p.memory_bytes),
+                    value: subtree.get(&p.pid).copied().unwrap_or(metric.value(p)),
                 })
                 .collect()
         } else {
@@ -418,7 +562,7 @@ impl App {
                 .processes
                 .values()
                 .filter(|p| {
-                    p.memory_bytes > 0
+                    metric.value(p) > 0
                         && (filter_lower.is_empty()
                             || p.name.to_lowercase().contains(&filter_lower)
                             || p.command.to_lowercase().contains(&filter_lower))
@@ -426,13 +570,37 @@ impl App {
                 .map(|p| TreemapItem {
                     pid: p.pid,
                     label: p.name.clone(),
-                    value: p.memory_bytes,
+                    value: metric.value(p),
                 })
                 .collect()
         };
 
         if self.group_view && source_pids.is_none() {
-            items = self.group_items(&filter_lower);
+            let mut keyed = self.group_items(&filter_lower);
+            let host = if self.view == ViewMode::Containers {
+                keyed
+                    .iter()
+                    .position(|(key, _)| key == "host")
+                    .map(|i| keyed.remove(i).1)
+            } else {
+                None
+            };
+            items = keyed.into_iter().map(|(_, item)| item).collect();
+            if let Some(host) = host {
+                // The host usually dwarfs every container: cap its tile so
+                // the containers stay visible, keeping its real size in the
+                // label.
+                let containers: u64 = items.iter().map(|it| it.value).sum();
+                items.push(TreemapItem {
+                    pid: 0,
+                    label: format!("host: {} (not to scale)", self.metric.format(host.value)),
+                    value: if containers > 0 {
+                        host.value.min(containers)
+                    } else {
+                        host.value
+                    },
+                });
+            }
         }
 
         #[cfg(feature = "perf-tracing")]
@@ -445,7 +613,10 @@ impl App {
         let mut other_count = 0usize;
         let mut other_value = 0u64;
 
-        if total_value > 0 && self.group_threshold > 0.0 {
+        // Containers are few and often small next to the host: never fold
+        // them into "Other".
+        let fold = self.view != ViewMode::Containers || source_pids.is_some();
+        if fold && total_value > 0 && self.group_threshold > 0.0 {
             let mut filtered = Vec::with_capacity(items.len());
             for item in items.into_iter() {
                 let ratio = item.value as f64 / total_value as f64;
@@ -480,7 +651,7 @@ impl App {
             SortMode::Name => items.sort_by_key(|a| a.label.to_lowercase()),
         }
 
-        if self.max_visible_procs > 0 && items.len() > self.max_visible_procs {
+        if fold && self.max_visible_procs > 0 && items.len() > self.max_visible_procs {
             let small_items = items.split_off(self.max_visible_procs);
             other_count += small_items.len();
             other_value += small_items.iter().map(|i| i.value).sum::<u64>();
@@ -494,7 +665,7 @@ impl App {
                 label: format!(
                     "Other ({} procs, {})",
                     other_count,
-                    format_bytes(other_value)
+                    self.metric.format(other_value)
                 ),
                 value: capped_value,
             });
@@ -610,6 +781,9 @@ impl App {
         if code == kb.toggle_activity {
             return Action::ToggleActivity;
         }
+        if code == kb.cycle_metric {
+            return Action::CycleMetric;
+        }
 
         Action::None
     }
@@ -693,8 +867,28 @@ impl App {
             Action::Kill(_) | Action::ForceKill(_) if self.group_view => {
                 self.set_status("App view: press g for process view to kill a process");
             }
+            Action::CycleMetric => {
+                let gpu = self
+                    .snapshot
+                    .process_tree
+                    .processes
+                    .values()
+                    .any(|p| p.extras.gpu_memory_bytes.is_some_and(|b| b > 0));
+                self.metric = self.metric.next(gpu);
+                self.recompute_subtree_sizes();
+                self.zoom_stack.clear();
+                self.selected_index = 0;
+                self.needs_relayout = true;
+                self.set_status(&format!("Size by {}", self.metric.label()));
+            }
             Action::ToggleGroupView => {
-                self.group_view = !self.group_view;
+                let has_containers = self.has_containers();
+                self.view = match self.view {
+                    ViewMode::Processes => ViewMode::Apps,
+                    ViewMode::Apps if has_containers => ViewMode::Containers,
+                    ViewMode::Apps | ViewMode::Containers => ViewMode::Processes,
+                };
+                self.group_view = self.view != ViewMode::Processes;
                 self.zoom_stack.clear();
                 self.selected_index = 0;
                 self.needs_relayout = true;
@@ -957,6 +1151,7 @@ mod tests {
             group_name: None,
             priority: None,
             io_stats: None,
+            extras: Default::default(),
         }
     }
 
@@ -1020,12 +1215,102 @@ mod tests {
             sort_mode,
             keybinds: ResolvedKeybinds::from_config(&crate::config::KeybindsConfig::default()),
             group_view: false,
+            view: ViewMode::Processes,
+            metric: SizeMetric::Memory,
             audit: None,
             agent_actions_enabled: false,
             activity: None,
         };
         app.compute_layout(100, 50);
         app
+    }
+
+    #[test]
+    fn size_metric_cycle_skips_gpu_without_data() {
+        assert_eq!(SizeMetric::Memory.next(false), SizeMetric::Cpu);
+        assert_eq!(SizeMetric::Cpu.next(false), SizeMetric::Io);
+        assert_eq!(SizeMetric::Io.next(false), SizeMetric::Memory);
+        assert_eq!(SizeMetric::Io.next(true), SizeMetric::Gpu);
+        assert_eq!(SizeMetric::Gpu.next(true), SizeMetric::Memory);
+        assert_eq!(SizeMetric::from_str_config("IO"), SizeMetric::Io);
+        assert_eq!(SizeMetric::from_str_config("bogus"), SizeMetric::Memory);
+    }
+
+    #[test]
+    fn size_metric_formats_per_unit() {
+        assert_eq!(SizeMetric::Cpu.format(1234), "12.3% CPU");
+        assert_eq!(SizeMetric::Io.format(2048), "2 KB/s");
+        assert!(SizeMetric::Gpu.format(1 << 30).ends_with("VRAM"));
+    }
+
+    #[test]
+    fn cpu_metric_sizes_tiles_by_cpu_and_hides_idle() {
+        let procs = vec![
+            make_test_process(1, "big_idle", 900_000_000, 0.0),
+            make_test_process(2, "busy", 10_000_000, 80.0),
+            make_test_process(3, "warm", 20_000_000, 20.0),
+        ];
+        let mut app = make_test_app_with_processes(procs, SortMode::Memory);
+        assert_eq!(app.layout_rects[0].label, "big_idle");
+
+        app.dispatch(Action::CycleMetric);
+        assert_eq!(app.metric, SizeMetric::Cpu);
+        app.compute_layout(100, 50);
+        let labels: Vec<&str> = app.layout_rects.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, vec!["busy", "warm"]);
+        assert_eq!(app.header_badges(), vec!["size: cpu"]);
+    }
+
+    #[test]
+    fn view_cycle_includes_containers_only_when_present() {
+        let mut app = make_test_app_with_processes(
+            vec![make_test_process(1, "a", 1_000, 0.0)],
+            SortMode::Memory,
+        );
+        assert_eq!(app.next_view_label(), "Apps");
+        app.dispatch(Action::ToggleGroupView);
+        assert_eq!(app.view, ViewMode::Apps);
+        assert_eq!(app.next_view_label(), "Procs");
+        app.dispatch(Action::ToggleGroupView);
+        assert_eq!(app.view, ViewMode::Processes);
+        assert!(!app.group_view);
+
+        let mut boxed = make_test_process(2, "nginx", 2_000, 0.0);
+        boxed.extras.container = Some(crate::system::containers::ContainerInfo {
+            runtime: "docker",
+            id: "0123456789abcdef".into(),
+            name: Some("web".into()),
+        });
+        app.snapshot.process_tree.processes.insert(2, boxed);
+        app.dispatch(Action::ToggleGroupView);
+        assert_eq!(app.next_view_label(), "Ctrs");
+        app.dispatch(Action::ToggleGroupView);
+        assert_eq!(app.view, ViewMode::Containers);
+        assert_eq!(app.header_badges(), vec!["containers"]);
+        app.compute_layout(100, 50);
+        let mut labels: Vec<String> = app.layout_rects.iter().map(|r| r.label.clone()).collect();
+        labels.sort();
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert!(labels.iter().any(|l| l.starts_with("host")), "{labels:?}");
+        assert!(labels.iter().any(|l| l.contains("web")), "{labels:?}");
+
+        // A container whose name starts with "host" is still a container.
+        let mut tricky = make_test_process(3, "agent", 3_000, 0.0);
+        tricky.extras.container = Some(crate::system::containers::ContainerInfo {
+            runtime: "docker",
+            id: "fedcba9876543210".into(),
+            name: Some("host-agent".into()),
+        });
+        app.snapshot.process_tree.processes.insert(3, tricky);
+        app.needs_relayout = true;
+        app.compute_layout(100, 50);
+        let labels: Vec<&str> = app.layout_rects.iter().map(|r| r.label.as_str()).collect();
+        assert!(labels.contains(&"host-agent (docker)"), "{labels:?}");
+        assert_eq!(
+            labels.iter().filter(|l| l.starts_with("host:")).count(),
+            1,
+            "{labels:?}"
+        );
     }
 
     #[test]

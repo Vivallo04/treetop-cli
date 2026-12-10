@@ -16,13 +16,16 @@ pub fn render(
     status_message: Option<&(String, std::time::Instant)>,
     theme: &Theme,
     is_zoomed: bool,
-    group_view: bool,
+    next_view: &str,
 ) {
     let bg_style = Style::default().bg(theme.statusbar_bg);
 
     // Status message takes priority
     if let Some((msg, _)) = status_message {
-        let color = if msg.starts_with("Sent") || msg.starts_with("Killed") {
+        let color = if ["Sent", "Killed", "Size by"]
+            .iter()
+            .any(|p| msg.starts_with(p))
+        {
             theme.status_ok
         } else {
             theme.status_err
@@ -79,7 +82,8 @@ pub fn render(
             }
             pills.extend([
                 ("k", "Kill", 5),
-                ("g", if group_view { "Procs" } else { "Apps" }, 3),
+                ("g", next_view, 3),
+                ("m", "Size", 7),
                 ("a", "Agents", 5),
                 ("d", "Detail", 6),
                 ("c", "Color", 8),
