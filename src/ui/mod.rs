@@ -47,7 +47,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             &app.theme,
             app.color_support,
         );
-        treemap_widget::render(
+        treemap_widget::render_metric(
             frame,
             treemap_area,
             &colored,
@@ -56,6 +56,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             app.min_rect_height,
             app.border_style,
             &app.theme,
+            app.metric,
         );
 
         if let Some(process) = app.selected_process() {
@@ -81,7 +82,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             &app.theme,
             app.color_support,
         );
-        treemap_widget::render(
+        treemap_widget::render_metric(
             frame,
             content_area,
             &colored,
@@ -90,6 +91,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             app.min_rect_height,
             app.border_style,
             &app.theme,
+            app.metric,
         );
     }
 
@@ -103,7 +105,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.border_style,
         &breadcrumbs,
         &app.cpu_history,
-        app.group_view,
+        &app.header_badges(),
     );
     statusbar::render(
         frame,
@@ -113,7 +115,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.status_message.as_ref(),
         &app.theme,
         app.is_zoomed(),
-        app.group_view,
+        app.next_view_label(),
     );
 
     // In app view a tile is a whole group: show its label and total.
@@ -124,14 +126,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             .map(|r| selection_bar::SelectionInfo {
                 pid: r.pid,
                 name: r.label.clone(),
-                memory_bytes: r.value,
+                value: app.metric.format(r.value),
             })
     } else {
         app.selected_process()
             .map(|p| selection_bar::SelectionInfo {
                 pid: p.pid,
                 name: p.name.clone(),
-                memory_bytes: p.memory_bytes,
+                value: app.metric.format(app.metric.value(p)),
             })
     };
     selection_bar::render(frame, chunks[2], selected, &app.theme);

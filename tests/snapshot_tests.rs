@@ -18,6 +18,7 @@ fn mock_process(pid: u32, ppid: u32, name: &str, memory_bytes: u64) -> ProcessIn
         group_name: None,
         priority: None,
         io_stats: None,
+        extras: Default::default(),
     }
 }
 

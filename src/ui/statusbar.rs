@@ -16,7 +16,7 @@ pub fn render(
     status_message: Option<&(String, std::time::Instant)>,
     theme: &Theme,
     is_zoomed: bool,
-    group_view: bool,
+    next_view: &str,
 ) {
     let bg_style = Style::default().bg(theme.statusbar_bg);
 
@@ -79,7 +79,8 @@ pub fn render(
             }
             pills.extend([
                 ("k", "Kill", 5),
-                ("g", if group_view { "Procs" } else { "Apps" }, 3),
+                ("g", next_view, 3),
+                ("m", "Size", 7),
                 ("a", "Agents", 5),
                 ("d", "Detail", 6),
                 ("c", "Color", 8),

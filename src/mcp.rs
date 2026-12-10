@@ -24,7 +24,7 @@ const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"]
 
 const INSTRUCTIONS: &str = "treetop reports live process and memory data. Start with \
 system_overview, then drill down with top_processes, list_groups, find_processes, \
-process_detail and process_tree. Memory is resident set size in bytes. \
+process_detail and process_tree; find_port answers \"what is on :3000?\". Memory is resident set size in bytes. \
 `subtree_memory_bytes` includes descendants. Groups of kind `agent` are a coding agent \
 plus everything it spawned. Command lines are omitted unless include_command is true. \
 To stop a process: plan_action first (a dry run that shows targets, protected processes \
@@ -168,6 +168,7 @@ impl Server {
             "execute_action" => self.execute_action(&args),
             "diagnose" => self.diagnose(&args),
             "recent_actions" => self.recent_actions(&args),
+            "find_port" => self.find_port(&args),
             _ => return Err((-32602, format!("unknown tool: {name}"))),
         };
         Ok(match outcome {
@@ -200,7 +201,7 @@ impl Server {
         let limit = arg_usize(args, "limit", 10, 200)?;
         let group_by = match args.get("group_by").and_then(Value::as_str) {
             None => None,
-            Some(s) => Some(GroupBy::parse(s).ok_or("group_by must be app or user")?),
+            Some(s) => Some(GroupBy::parse(s).ok_or("group_by must be app, user or container")?),
         };
         let snap = self.snapshot();
         let doc = JsonSnapshot::from_snapshot(
@@ -218,7 +219,7 @@ impl Server {
 
     fn list_groups(&mut self, args: &Value) -> Result<Value, String> {
         let by_arg = args.get("by").and_then(Value::as_str).unwrap_or("app");
-        let by = GroupBy::parse(by_arg).ok_or("by must be app or user")?;
+        let by = GroupBy::parse(by_arg).ok_or("by must be app, user or container")?;
         let sort = parse_sort(args)?;
         let limit = arg_usize(args, "limit", 15, 200)?;
         let snap = self.snapshot();
@@ -339,9 +340,25 @@ impl Server {
 impl Server {
     fn action_args(args: &Value) -> Result<(u32, ActionKind, bool), String> {
         let pid = arg_pid(args)?;
-        let signal = args.get("signal").and_then(Value::as_str).unwrap_or("term");
-        let action = ActionKind::parse(signal)
-            .ok_or_else(|| format!("signal must be term or kill, got `{signal}`"))?;
+        // `action` is the v0.5 name; `signal` stays as an alias.
+        let name = args
+            .get("action")
+            .or_else(|| args.get("signal"))
+            .and_then(Value::as_str)
+            .unwrap_or("term");
+        let action = if name.eq_ignore_ascii_case("renice") {
+            let nice = args
+                .get("nice")
+                .and_then(Value::as_i64)
+                .ok_or("action=renice needs an integer `nice` (-20..=19)")?;
+            if !(-20..=19).contains(&nice) {
+                return Err(format!("nice must be -20..=19, got {nice}"));
+            }
+            ActionKind::Renice(nice as i8)
+        } else {
+            ActionKind::parse(name)
+                .ok_or_else(|| format!("action must be term, kill or renice, got `{name}`"))?
+        };
         Ok((pid, action, arg_bool(args, "include_children")))
     }
 
@@ -441,6 +458,32 @@ impl Server {
         serde_json::to_value(&report).map_err(|e| e.to_string())
     }
 
+    fn find_port(&mut self, args: &Value) -> Result<Value, String> {
+        let port = match args.get("port") {
+            None => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                    .ok_or("port must be an integer from 1 to 65535")?,
+            ),
+        };
+        if let Some(c) = self.collector.as_mut() {
+            c.invalidate_scans();
+        }
+        let snap = self.snapshot();
+        let rows = crate::export::port_rows(&snap, port);
+        Ok(json!({
+            "port": port,
+            "listening": rows,
+            "note": if rows.is_empty() && port.is_some() {
+                "Nothing visible is listening on this port. Sockets of other users' processes may be hidden without elevated privileges."
+            } else {
+                ""
+            },
+        }))
+    }
+
     fn recent_actions(&mut self, args: &Value) -> Result<Value, String> {
         let limit = arg_usize(args, "limit", 20, 200)?;
         let audit = AuditLog::from_policy(&self.config.agent);
@@ -518,7 +561,9 @@ fn error_response(id: Value, code: i64, message: &str) -> String {
 fn parse_sort(args: &Value) -> Result<ExportSort, String> {
     match args.get("sort").and_then(Value::as_str) {
         None => Ok(ExportSort::Memory),
-        Some(s) => ExportSort::parse(s).ok_or_else(|| "sort must be memory, cpu or name".into()),
+        Some(s) => {
+            ExportSort::parse(s).ok_or_else(|| "sort must be memory, cpu, name, io or gpu".into())
+        }
     }
 }
 
@@ -545,7 +590,7 @@ fn arg_pid(args: &Value) -> Result<u32, String> {
 }
 
 fn tool_definitions() -> Value {
-    let sort = json!({"type": "string", "enum": ["memory", "cpu", "name"], "description": "Sort order (default memory)"});
+    let sort = json!({"type": "string", "enum": ["memory", "cpu", "name", "io", "gpu"], "description": "Sort order (default memory). io = disk read+write rate, gpu = dedicated GPU memory."});
     let include_command = json!({"type": "boolean", "description": "Include full command lines (may contain secrets). Default false."});
     let read_only = json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false});
     json!([
@@ -563,7 +608,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "sort": sort,
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 10"},
-                "group_by": {"type": "string", "enum": ["app", "user"]},
+                "group_by": {"type": "string", "enum": ["app", "user", "container"]},
                 "include_command": include_command,
             }, "additionalProperties": false},
             "annotations": read_only,
@@ -573,7 +618,7 @@ fn tool_definitions() -> Value {
             "title": "List groups",
             "description": "Rollups: apps with their helper processes and coding agents with everything they spawned (by=app), or per user (by=user).",
             "inputSchema": {"type": "object", "properties": {
-                "by": {"type": "string", "enum": ["app", "user"], "description": "Default app"},
+                "by": {"type": "string", "enum": ["app", "user", "container"], "description": "Default app. container groups Linux containers; other processes form `host`."},
                 "sort": sort,
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 15"},
             }, "additionalProperties": false},
@@ -611,12 +656,23 @@ fn tool_definitions() -> Value {
             "annotations": read_only,
         },
         {
+            "name": "find_port",
+            "title": "Find port",
+            "description": "Which process listens on a port (\"what is on :3000?\"), or every listening socket when port is omitted. Returns pid, name, app, role, owning agent and container.",
+            "inputSchema": {"type": "object", "properties": {
+                "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+            }, "additionalProperties": false},
+            "annotations": read_only,
+        },
+        {
             "name": "plan_action",
             "title": "Plan an action (dry run)",
-            "description": "Dry run of terminating (signal=term) or force-killing (signal=kill) a process, optionally with its descendants. Changes nothing. Returns the targets, protected processes that would be skipped, memory freed, whether policy allows it, and a short-lived token for execute_action.",
+            "description": "Dry run of terminating (action=term), force-killing (action=kill) or renicing (action=renice with nice) a process, optionally with its descendants. Changes nothing. Returns the targets (with their container, if any), protected processes that would be skipped, memory freed, notes, whether policy allows it, and a short-lived token for execute_action.",
             "inputSchema": {"type": "object", "properties": {
                 "pid": {"type": "integer", "minimum": 0},
-                "signal": {"type": "string", "enum": ["term", "kill"], "description": "Default term"},
+                "action": {"type": "string", "enum": ["term", "kill", "renice"], "description": "Default term"},
+                "signal": {"type": "string", "enum": ["term", "kill"], "description": "Deprecated alias of action"},
+                "nice": {"type": "integer", "minimum": -20, "maximum": 19, "description": "For action=renice: new niceness (higher = lower priority)"},
                 "include_children": {"type": "boolean", "description": "Also stop every descendant (children first). Default false."},
             }, "required": ["pid"], "additionalProperties": false},
             "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false},
@@ -624,10 +680,12 @@ fn tool_definitions() -> Value {
         {
             "name": "execute_action",
             "title": "Execute a planned action",
-            "description": "Execute a plan from plan_action. Needs the plan's token and identical pid, signal and include_children. Refused if the processes changed since planning, the token expired, the user has not enabled agent actions, or the rate limit is reached. Never escalates term to kill.",
+            "description": "Execute a plan from plan_action. Needs the plan's token and identical pid, action (and nice), and include_children. Refused if the processes changed since planning, the token expired, the user has not enabled agent actions, or the rate limit is reached. Never escalates term to kill.",
             "inputSchema": {"type": "object", "properties": {
                 "pid": {"type": "integer", "minimum": 0},
-                "signal": {"type": "string", "enum": ["term", "kill"], "description": "Default term"},
+                "action": {"type": "string", "enum": ["term", "kill", "renice"], "description": "Default term"},
+                "signal": {"type": "string", "enum": ["term", "kill"], "description": "Deprecated alias of action"},
+                "nice": {"type": "integer", "minimum": -20, "maximum": 19, "description": "For action=renice"},
                 "include_children": {"type": "boolean", "description": "Default false"},
                 "token": {"type": "string", "description": "Token returned by plan_action"},
             }, "required": ["pid", "token"], "additionalProperties": false},
@@ -636,7 +694,7 @@ fn tool_definitions() -> Value {
         {
             "name": "diagnose",
             "title": "Diagnose",
-            "description": "Sample twice and report findings: memory and swap pressure, runaway CPU, memory growth (possible leaks), zombies, duplicate dev servers, heavy coding-agent trees. Each finding has a severity and a suggested next step.",
+            "description": "Sample twice and report findings: memory and swap pressure, runaway CPU, memory growth (possible leaks), zombies, duplicate dev servers (with ports), heavy coding-agent trees, heavy containers, idle local LLM runtimes holding memory. Each finding has a severity and a suggested next step.",
             "inputSchema": {"type": "object", "properties": {
                 "duration_ms": {"type": "integer", "minimum": 0, "maximum": 30000, "description": "Time between samples. Default 2000."},
             }, "additionalProperties": false},
@@ -699,7 +757,7 @@ mod tests {
         let mut s = Server::new();
         let r = call(&mut s, 1, "tools/list", json!({}));
         let tools = r["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         for t in tools {
             let destructive = t["name"] == "execute_action";
             assert_eq!(

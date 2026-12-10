@@ -1,4 +1,11 @@
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::time::Duration;
+
 use super::{IoStats, PlatformExtensions};
+use crate::system::containers::{self, ContainerInfo};
+use crate::system::gpu::parse_drm_fdinfo;
+use crate::system::ports::{self, ListenPort, Protocol};
 
 pub struct Platform;
 
@@ -55,4 +62,140 @@ impl PlatformExtensions for Platform {
             write_bytes: write_bytes?,
         })
     }
+
+    fn listening_ports() -> HashMap<u32, Vec<ListenPort>> {
+        let mut by_inode: HashMap<u64, ListenPort> = HashMap::new();
+        for (file, proto) in [
+            ("tcp", Protocol::Tcp),
+            ("tcp6", Protocol::Tcp),
+            ("udp", Protocol::Udp),
+            ("udp6", Protocol::Udp),
+        ] {
+            if let Ok(text) = std::fs::read_to_string(format!("/proc/net/{file}")) {
+                by_inode.extend(ports::parse_proc_net(&text, proto));
+            }
+        }
+        let mut out: HashMap<u32, Vec<ListenPort>> = HashMap::new();
+        if by_inode.is_empty() {
+            return out;
+        }
+        // Map socket inodes to the processes holding them. Other users'
+        // fd directories are unreadable without privileges and skipped.
+        let Ok(procs) = std::fs::read_dir("/proc") else {
+            return out;
+        };
+        for entry in procs.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+                continue;
+            };
+            for fd in fds.flatten() {
+                let Ok(target) = std::fs::read_link(fd.path()) else {
+                    continue;
+                };
+                let target = target.to_string_lossy();
+                if let Some(inode) = target
+                    .strip_prefix("socket:[")
+                    .and_then(|s| s.strip_suffix(']'))
+                    .and_then(|s| s.parse::<u64>().ok())
+                    && let Some(port) = by_inode.get(&inode)
+                {
+                    out.entry(pid).or_default().push(port.clone());
+                }
+            }
+        }
+        for list in out.values_mut() {
+            ports::normalize(list);
+        }
+        out
+    }
+
+    fn process_container(pid: u32) -> Option<ContainerInfo> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        containers::parse_cgroup(&text)
+    }
+
+    fn container_names() -> HashMap<String, String> {
+        let mut sockets = vec![
+            "/var/run/docker.sock".to_string(),
+            "/run/podman/podman.sock".to_string(),
+        ];
+        if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+            sockets.push(format!("{dir}/podman/podman.sock"));
+            sockets.push(format!("{dir}/docker.sock"));
+        }
+        let mut names = HashMap::new();
+        for path in sockets {
+            if let Some(resp) = http_get_unix(&path, "/containers/json") {
+                names.extend(containers::parse_containers_response(&resp));
+            }
+        }
+        names
+    }
+
+    fn gpu_memory() -> HashMap<u32, u64> {
+        let mut out = super::nvml::gpu_memory();
+        // DRM clients: one fd per client may be duplicated across fds and
+        // processes (fork, dup); count each client id once, for the first
+        // process seen holding it.
+        let mut seen: HashSet<u64> = HashSet::new();
+        let Ok(procs) = std::fs::read_dir("/proc") else {
+            return out;
+        };
+        for entry in procs.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(fds) = std::fs::read_dir(entry.path().join("fdinfo")) else {
+                continue;
+            };
+            let mut total = 0u64;
+            for fd in fds.flatten() {
+                // Cheap pre-check: only DRM device fds are interesting.
+                let link = entry.path().join("fd").join(fd.file_name());
+                if !std::fs::read_link(&link)
+                    .map(|t| t.to_string_lossy().starts_with("/dev/dri/"))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                if let Ok(text) = std::fs::read_to_string(fd.path())
+                    && let Some((client, bytes)) = parse_drm_fdinfo(&text)
+                    && seen.insert(client)
+                {
+                    total += bytes;
+                }
+            }
+            if total > 0 {
+                *out.entry(pid).or_default() += total;
+            }
+        }
+        out
+    }
+}
+
+/// Minimal HTTP/1.0 GET over a Unix socket (Docker/Podman API).
+fn http_get_unix(path: &str, request_path: &str) -> Option<String> {
+    let mut stream = std::os::unix::net::UnixStream::connect(path).ok()?;
+    let timeout = Some(Duration::from_millis(300));
+    stream.set_read_timeout(timeout).ok()?;
+    stream.set_write_timeout(timeout).ok()?;
+    write!(
+        stream,
+        "GET {request_path} HTTP/1.0\r\nHost: localhost\r\n\r\n"
+    )
+    .ok()?;
+    let mut buf = Vec::new();
+    stream.take(4 * 1024 * 1024).read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
 }

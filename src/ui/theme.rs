@@ -765,6 +765,7 @@ mod tests {
             group_name: None,
             priority: None,
             io_stats: None,
+            extras: Default::default(),
         }
     }
 

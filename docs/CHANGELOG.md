@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added (v0.5: modern workloads)
+- Listening ports on Linux, macOS and Windows: `listening_ports` on every process, a Ports line in the detail panel, `treetop ports [--port N] [--json]` (exit 1 if nothing listens on N) and the MCP tool `find_port`.
+- Containers on Linux (docker, podman, kubernetes, lxc, systemd-nspawn) from cgroups, named through the Docker/Podman socket when reachable: `container` on every process, `--group-by container` / MCP `list_groups by=container`, and a containers view on `g` in the TUI.
+- GPU memory per process: NVIDIA through NVML (loaded at runtime, Linux and Windows) and AMD/Intel through DRM fdinfo on Linux. `gpu_memory_bytes` is `null` where the platform has no per-process figure (macOS).
+- `llm_runtime` role for ollama, llama.cpp (llama-server/cli), vLLM, LM Studio, koboldcpp, LocalAI, text-generation-webui and mlx_lm.
+- Disk I/O rate per process (`io_rate_bytes_per_sec`), available from the first sample.
+- `--sort io|gpu` and MCP `top_processes sort=io|gpu`.
+- TUI: `m` cycles what tile size means (memory, CPU, disk I/O, GPU memory); `general.size_metric` sets the default.
+- `treetop renice PID --nice N` and MCP `plan_action action=renice nice=N`, through the same dry-run/token/policy/audit pipeline as kill. Needs `"renice"` in `allowed_signals`; raising priority also needs `allow_priority_raise = true`.
+- `diagnose`: `heavy_container` and `idle_llm_runtime` findings; duplicate dev servers list their ports.
+- Action plans name the container of each target and suggest stopping the container instead.
+
+### Changed (v0.5)
+- MCP `plan_action` / `execute_action` take `action` (`term`, `kill`, `renice`); `signal` remains as an alias.
+
 ### Added (v0.4: agents can act, safely)
 - `treetop kill PID [--tree] [--signal term|kill]`: a dry run by default that lists the targets, protected processes it skips and memory freed, and prints a confirmation token; `--confirm TOKEN` executes. `--json` on every agent subcommand.
 - `[agent]` config section. Agent actions are off until `allow_actions = true`; only `term` is allowed by default; rate limit, token lifetime, extra protected names and audit log path are configurable.

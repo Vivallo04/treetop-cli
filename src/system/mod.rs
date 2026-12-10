@@ -1,7 +1,10 @@
 pub mod collector;
+pub mod containers;
+pub mod gpu;
 pub mod grouping;
 pub mod history;
 pub mod kill;
 pub mod platform;
+pub mod ports;
 pub mod process;
 pub mod snapshot;

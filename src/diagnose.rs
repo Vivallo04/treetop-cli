@@ -40,7 +40,8 @@ impl Severity {
 pub struct Finding {
     pub severity: Severity,
     /// Stable identifier: memory_pressure, swap_pressure, runaway_cpu,
-    /// zombies, memory_growth, duplicate_dev_servers, heavy_agent, dominant_app.
+    /// zombies, memory_growth, duplicate_dev_servers, heavy_agent, dominant_app,
+    /// heavy_container, idle_llm_runtime.
     pub kind: &'static str,
     pub summary: String,
     pub pids: Vec<u32>,
@@ -255,10 +256,23 @@ pub fn analyse(samples: &[SystemSnapshot], duration_ms: u64, self_pid: u32) -> R
         if pids.len() > 1 {
             pids.sort_unstable();
             let name = tree.processes[&pids[0]].name.clone();
+            let mut ports: Vec<u16> = pids
+                .iter()
+                .flat_map(|pid| tree.processes[pid].extras.listening_ports.iter())
+                .map(|lp| lp.port)
+                .collect();
+            ports.sort_unstable();
+            ports.dedup();
+            let on = if ports.is_empty() {
+                String::new()
+            } else {
+                let list: Vec<String> = ports.iter().map(|p| format!(":{p}")).collect();
+                format!(" on {}", list.join(", "))
+            };
             findings.push(Finding {
                 severity: Severity::Info,
                 kind: "duplicate_dev_servers",
-                summary: format!("{} identical dev servers running ({name})", pids.len()),
+                summary: format!("{} identical dev servers running ({name}){on}", pids.len()),
                 suggestion: format!("keep one; `treetop kill {}` (dry run)", pids[1]),
                 pids,
             });
@@ -305,6 +319,97 @@ pub fn analyse(samples: &[SystemSnapshot], duration_ms: u64, self_pid: u32) -> R
         }
     }
 
+    // Containers: the host can only see them on Linux.
+    if tree
+        .processes
+        .values()
+        .any(|p| p.extras.container.is_some())
+    {
+        let by_ctr = build_groups(
+            &procs,
+            &classes,
+            GroupBy::Container,
+            ExportSort::Memory,
+            None,
+        );
+        for g in by_ctr.iter().filter(|g| g.kind == GroupKind::Container) {
+            let share = pct(g.memory_bytes, last.memory_total);
+            if g.memory_bytes < 2048 * MB && share < 25.0 {
+                continue;
+            }
+            let ctr = tree
+                .processes
+                .get(&g.top_pid)
+                .and_then(|p| p.extras.container.as_ref());
+            let suggestion = match ctr {
+                Some(c) if c.runtime == "docker" || c.runtime == "podman" => format!(
+                    "stop it with `{} stop {}` rather than killing its processes",
+                    c.runtime,
+                    c.name
+                        .clone()
+                        .unwrap_or_else(|| c.id.chars().take(12).collect())
+                ),
+                Some(c) if c.runtime == "kubernetes" => {
+                    "scale the pod down with kubectl rather than killing its processes".into()
+                }
+                _ => "stop the container with its runtime rather than killing its processes".into(),
+            };
+            findings.push(Finding {
+                severity: Severity::Info,
+                kind: "heavy_container",
+                summary: format!(
+                    "container {} uses {} ({share}% of RAM) across {} processes",
+                    g.label,
+                    human(g.memory_bytes),
+                    g.process_count
+                ),
+                pids: g.pids.iter().take(10).copied().collect(),
+                suggestion,
+            });
+        }
+    }
+
+    // Local LLM runtimes holding a model while doing nothing.
+    for (pid, c) in &classes {
+        if c.role != Some(ProcessRole::LlmRuntime) {
+            continue;
+        }
+        let Some(p) = tree.processes.get(pid) else {
+            continue;
+        };
+        let held = p.memory_bytes + p.extras.gpu_memory_bytes.unwrap_or(0);
+        let idle = cpu_samples.iter().all(|s| {
+            s.process_tree
+                .processes
+                .get(pid)
+                .is_some_and(|q| q.cpu_percent < 2.0)
+        });
+        if held < 2048 * MB || !idle {
+            continue;
+        }
+        let vram = match p.extras.gpu_memory_bytes {
+            Some(v) if v > 0 => format!(" + {} VRAM", human(v)),
+            _ => String::new(),
+        };
+        let unload = if p.name.to_lowercase().contains("ollama") {
+            "unload the model with `ollama stop <model>`".to_string()
+        } else {
+            "unload the model in its UI".to_string()
+        };
+        findings.push(Finding {
+            severity: Severity::Info,
+            kind: "idle_llm_runtime",
+            summary: format!(
+                "{} [{pid}] holds {}{vram} while idle (<2% CPU across {} sample(s))",
+                p.name,
+                human(p.memory_bytes),
+                cpu_samples.len()
+            ),
+            pids: vec![*pid],
+            suggestion: format!("{unload}, or plan `treetop kill {pid}` (dry run)"),
+        });
+    }
+
     findings.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.kind.cmp(b.kind)));
     Report {
         schema_version: SCHEMA_VERSION,
@@ -341,6 +446,7 @@ mod tests {
             group_name: None,
             priority: None,
             io_stats: None,
+            extras: Default::default(),
         }
     }
 
@@ -404,6 +510,51 @@ mod tests {
             assert!(k.contains(&want), "missing {want}: {k:?}");
         }
         assert_eq!(r.findings[0].kind, "memory_pressure", "critical first");
+    }
+
+    #[test]
+    fn idle_llm_runtime_and_heavy_container_are_found() {
+        let mut ollama = p(30, 1, "ollama", 4000, 0.5);
+        ollama.command = "ollama serve".into();
+        let mut busy = p(31, 1, "llama-server", 4000, 60.0);
+        busy.command = "llama-server -m model.gguf".into();
+        let mut db = p(40, 1, "postgres", 3000, 1.0);
+        db.extras.container = Some(crate::system::containers::ContainerInfo {
+            runtime: "docker",
+            id: "abcdef0123456789".into(),
+            name: Some("db".into()),
+        });
+        let procs = || {
+            vec![
+                p(1, 0, "init", 1, 0.0),
+                ollama.clone(),
+                busy.clone(),
+                db.clone(),
+            ]
+        };
+        let r = analyse(
+            &[snap(64000, 20000, procs()), snap(64000, 20000, procs())],
+            2000,
+            999,
+        );
+        let idle: Vec<&Finding> = r
+            .findings
+            .iter()
+            .filter(|f| f.kind == "idle_llm_runtime")
+            .collect();
+        assert_eq!(idle.len(), 1, "{:?}", kinds(&r));
+        assert_eq!(idle[0].pids, vec![30]);
+        assert!(idle[0].suggestion.contains("ollama stop"));
+        let ctr = r
+            .findings
+            .iter()
+            .find(|f| f.kind == "heavy_container")
+            .expect("heavy_container");
+        assert!(
+            ctr.suggestion.contains("docker stop db"),
+            "{}",
+            ctr.suggestion
+        );
     }
 
     #[test]

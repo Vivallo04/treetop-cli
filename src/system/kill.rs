@@ -46,6 +46,89 @@ pub fn kill_process(sys: &System, pid: u32, signal: Signal) -> KillResult {
     }
 }
 
+/// Current niceness (-20..=19) of a process, where it can be read.
+pub fn current_niceness(pid: u32) -> Option<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        parse_stat_nice(&stat)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // getpriority returns -1 both on error and for nice -1: use errno.
+        unsafe { *libc::__error() = 0 };
+        let prio = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) };
+        let errno = unsafe { *libc::__error() };
+        if prio == -1 && errno != 0 {
+            None
+        } else {
+            Some(prio)
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Set a process's niceness. Unix: `setpriority`. Windows: the nearest
+/// priority class (idle, below normal, normal, above normal, high).
+pub fn set_niceness(pid: u32, nice: i8) -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        let rc = unsafe {
+            libc::setpriority(
+                libc::PRIO_PROCESS,
+                pid as libc::id_t,
+                libc::c_int::from(nice),
+            )
+        };
+        if rc == 0 {
+            Ok(format!("set nice {nice} on {pid}"))
+        } else {
+            let err = std::io::Error::last_os_error();
+            Err(format!("could not renice PID {pid}: {err}"))
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
+            IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_SET_INFORMATION,
+            SetPriorityClass,
+        };
+        let (class, name) = match nice {
+            15.. => (IDLE_PRIORITY_CLASS, "idle"),
+            1..=14 => (BELOW_NORMAL_PRIORITY_CLASS, "below normal"),
+            0 => (NORMAL_PRIORITY_CLASS, "normal"),
+            -9..=-1 => (ABOVE_NORMAL_PRIORITY_CLASS, "above normal"),
+            _ => (HIGH_PRIORITY_CLASS, "high"),
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+            if handle.is_null() {
+                let err = std::io::Error::last_os_error();
+                return Err(format!("could not open PID {pid}: {err}"));
+            }
+            let ok = SetPriorityClass(handle, class);
+            let err = std::io::Error::last_os_error();
+            CloseHandle(handle);
+            if ok != 0 {
+                Ok(format!("set priority class {name} on {pid}"))
+            } else {
+                Err(format!("could not renice PID {pid}: {err}"))
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (pid, nice);
+        Err("renice is not supported on this platform".into())
+    }
+}
+
 /// A value that identifies one process instance across separate treetop
 /// runs, so a reused PID is detected.
 ///
@@ -70,6 +153,13 @@ fn linux_start_ticks(pid: u32) -> Option<u64> {
     parse_stat_start_ticks(&stat)
 }
 
+/// Field 19 (`nice`) of /proc/<pid>/stat, counted from the last ')'.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_stat_nice(stat: &str) -> Option<i32> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(16)?.parse().ok()
+}
+
 /// Field 22 (`starttime`) of /proc/<pid>/stat. The command name (field 2)
 /// is in parentheses and may contain spaces or ')', so count from the last
 /// ')'.
@@ -88,6 +178,9 @@ mod start_id_tests {
         let stat = "4242 (my (weird) proc) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 50";
         assert_eq!(parse_stat_start_ticks(stat), Some(987654));
         assert_eq!(parse_stat_start_ticks("garbage"), None);
+        assert_eq!(parse_stat_nice(stat), Some(0));
+        let niced = "7 (x) S 1 7 7 0 -1 0 0 0 0 0 1 2 0 0 30 10 1 0 5 1000 50";
+        assert_eq!(parse_stat_nice(niced), Some(10));
     }
 
     #[cfg(target_os = "linux")]

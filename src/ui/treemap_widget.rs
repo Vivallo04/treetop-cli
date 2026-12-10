@@ -4,7 +4,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Widget;
 use std::collections::HashMap;
 
-use crate::format::{format_bytes, truncate_unicode};
+use crate::app::SizeMetric;
+use crate::format::truncate_unicode;
 use crate::ui::theme::{BorderStyle, ColoredTreemapRect, Theme};
 
 const LUMINANCE_BLACK_TEXT_THRESHOLD: f64 = 130.0;
@@ -16,9 +17,10 @@ pub struct TreemapWidget<'a> {
     min_label_height: u16,
     _border_style: BorderStyle,
     theme: &'a Theme,
+    metric: SizeMetric,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)] // memory-sized; used by tests and benches
 pub fn render(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -29,6 +31,32 @@ pub fn render(
     border_style: BorderStyle,
     theme: &Theme,
 ) {
+    render_metric(
+        frame,
+        area,
+        rects,
+        selected_index,
+        min_label_width,
+        min_label_height,
+        border_style,
+        theme,
+        SizeMetric::Memory,
+    );
+}
+
+/// Like [`render`], with tile values formatted for `metric`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_metric(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    rects: &[ColoredTreemapRect],
+    selected_index: usize,
+    min_label_width: u16,
+    min_label_height: u16,
+    border_style: BorderStyle,
+    theme: &Theme,
+    metric: SizeMetric,
+) {
     let widget = TreemapWidget {
         rects,
         selected_index,
@@ -36,6 +64,7 @@ pub fn render(
         min_label_height,
         _border_style: border_style,
         theme,
+        metric,
     };
     frame.render_widget(widget, area);
 }
@@ -125,7 +154,7 @@ impl<'a> Widget for TreemapWidget<'a> {
 
                 let value_y = label_y + 1;
                 if value_y < term_rect.y + term_rect.height && label_max_w >= 8 {
-                    let value_str = format_bytes(trect.value);
+                    let value_str = self.metric.format(trect.value);
                     let value = truncate_unicode(&value_str, label_max_w as usize);
                     let style = Style::default().fg(fg_color).bg(bg_color);
                     buf.set_string(label_x, value_y, &value, style);
@@ -459,6 +488,7 @@ mod tests {
             min_label_height,
             _border_style: BorderStyle::Thin,
             theme: &theme,
+            metric: SizeMetric::Memory,
         };
         widget.render(area, &mut buf);
         buf

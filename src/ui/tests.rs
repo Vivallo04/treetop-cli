@@ -56,6 +56,7 @@ fn make_process(pid: u32, name: &str, memory: u64, cpu: f32) -> ProcessInfo {
         group_name: None,
         priority: None,
         io_stats: None,
+        extras: Default::default(),
     }
 }
 
@@ -100,7 +101,7 @@ fn snapshot_header() {
             BorderStyle::Rounded,
             &[(1, "alpha".to_string())],
             &cpu_history,
-            false,
+            &[],
         );
     });
 
@@ -118,7 +119,7 @@ fn snapshot_statusbar() {
             None,
             &make_theme(),
             true,
-            false,
+            "Apps",
         );
     });
 
@@ -137,7 +138,7 @@ fn narrow_statusbar_keeps_essentials_and_never_clips_a_pill() {
                 None,
                 &make_theme(),
                 false,
-                false,
+                "Apps",
             );
         });
         assert!(output.contains("Quit"), "{width}: {output}");
@@ -148,7 +149,7 @@ fn narrow_statusbar_keeps_essentials_and_never_clips_a_pill() {
         assert!(
             [
                 "Quit", "Help", "Filter", "Apps", "Agents", "Zoom", "Kill", "Detail", "Sort",
-                "Color", "Theme", "Nav"
+                "Size", "Color", "Theme", "Nav"
             ]
             .contains(&last),
             "{width}: clipped pill in {trimmed:?}"
@@ -167,7 +168,7 @@ fn group_view_statusbar_offers_switch_back() {
             None,
             &make_theme(),
             false,
-            true,
+            "Procs",
         );
     });
     assert!(output.contains("Procs"), "{output}");
@@ -191,7 +192,7 @@ fn snapshot_selection_bar_with_selection() {
             Some(selection_bar::SelectionInfo {
                 pid: 1,
                 name: "Brave Browser Helper".to_string(),
-                memory_bytes: 571_400_000,
+                value: crate::format::format_bytes(571_400_000),
             }),
             &make_theme(),
         );
@@ -209,7 +210,7 @@ fn snapshot_selection_bar_truncation_right_memory_preserved() {
             Some(selection_bar::SelectionInfo {
                 pid: 99,
                 name: "Extremely Long Application Name With Suffix".to_string(),
-                memory_bytes: 1_234_567_890,
+                value: crate::format::format_bytes(1_234_567_890),
             }),
             &make_theme(),
         );

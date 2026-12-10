@@ -22,6 +22,10 @@ pub enum ExportSort {
     Memory,
     Cpu,
     Name,
+    /// Disk read + write rate.
+    Io,
+    /// Dedicated GPU memory.
+    Gpu,
 }
 
 impl ExportSort {
@@ -30,6 +34,8 @@ impl ExportSort {
             "memory" | "mem" => Some(Self::Memory),
             "cpu" => Some(Self::Cpu),
             "name" => Some(Self::Name),
+            "io" => Some(Self::Io),
+            "gpu" => Some(Self::Gpu),
             _ => None,
         }
     }
@@ -81,6 +87,10 @@ pub struct JsonGroup {
     pub process_count: usize,
     pub memory_bytes: u64,
     pub cpu_percent: f32,
+    /// Sum of members' dedicated GPU memory (0 when unreported).
+    pub gpu_memory_bytes: u64,
+    /// Sum of members' disk read + write rates.
+    pub io_rate_bytes_per_sec: u64,
     /// Largest member by memory.
     pub top_pid: u32,
     /// Member PIDs, largest memory first.
@@ -130,6 +140,15 @@ pub struct JsonProcess {
     /// Group key under `--group-by`, if grouping was requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// Sockets this process listens on (TCP LISTEN, bound UDP).
+    pub listening_ports: Vec<crate::system::ports::ListenPort>,
+    /// Container this process runs in (Linux), else null.
+    pub container: Option<crate::system::containers::ContainerInfo>,
+    /// Dedicated GPU memory; null where the platform does not report it.
+    pub gpu_memory_bytes: Option<u64>,
+    /// Disk read + write bytes per second since the previous sample; null
+    /// on the first sample or where per-process I/O is unavailable.
+    pub io_rate_bytes_per_sec: Option<u64>,
 }
 
 impl JsonSnapshot {
@@ -180,6 +199,10 @@ impl JsonSnapshot {
                     role: class.role,
                     agent_root_pid: class.agent_root,
                     group,
+                    listening_ports: p.extras.listening_ports.clone(),
+                    container: p.extras.container.clone(),
+                    gpu_memory_bytes: p.extras.gpu_memory_bytes,
+                    io_rate_bytes_per_sec: p.extras.io_rate_bytes,
                 }
             })
             .collect();
@@ -229,12 +252,16 @@ pub fn build_groups(
             process_count: 0,
             memory_bytes: 0,
             cpu_percent: 0.0,
+            gpu_memory_bytes: 0,
+            io_rate_bytes_per_sec: 0,
             top_pid: p.pid,
             pids: Vec::new(),
         });
         g.process_count += 1;
         g.memory_bytes += p.memory_bytes;
         g.cpu_percent += p.cpu_percent;
+        g.gpu_memory_bytes += p.extras.gpu_memory_bytes.unwrap_or(0);
+        g.io_rate_bytes_per_sec += p.extras.io_rate_bytes.unwrap_or(0);
         members
             .entry(key)
             .or_default()
@@ -268,11 +295,71 @@ pub fn build_groups(
                 .cmp(&b.label.to_lowercase())
                 .then_with(|| a.key.cmp(&b.key))
         }),
+        ExportSort::Io => groups.sort_by(|a, b| {
+            b.io_rate_bytes_per_sec
+                .cmp(&a.io_rate_bytes_per_sec)
+                .then_with(|| a.key.cmp(&b.key))
+        }),
+        ExportSort::Gpu => groups.sort_by(|a, b| {
+            b.gpu_memory_bytes
+                .cmp(&a.gpu_memory_bytes)
+                .then_with(|| a.key.cmp(&b.key))
+        }),
     }
     if let Some(n) = top {
         groups.truncate(n);
     }
     groups
+}
+
+/// One listening socket with its owner, for `treetop ports` and the
+/// `find_port` MCP tool.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct JsonPortRow {
+    pub port: u16,
+    pub protocol: crate::system::ports::Protocol,
+    pub address: String,
+    pub pid: u32,
+    pub name: String,
+    pub app: String,
+    pub role: Option<ProcessRole>,
+    pub agent_root_pid: Option<u32>,
+    pub container: Option<crate::system::containers::ContainerInfo>,
+    pub memory_bytes: u64,
+}
+
+/// Every listening socket (optionally only `port`), sorted by port.
+pub fn port_rows(snapshot: &SystemSnapshot, port: Option<u16>) -> Vec<JsonPortRow> {
+    let tree = &snapshot.process_tree;
+    let classes = grouping::classify(tree);
+    let mut rows: Vec<JsonPortRow> = tree
+        .processes
+        .values()
+        .flat_map(|p| {
+            let class = classes.get(&p.pid).cloned().unwrap_or_default();
+            p.extras
+                .listening_ports
+                .iter()
+                .filter(|lp| port.is_none_or(|want| lp.port == want))
+                .map(move |lp| JsonPortRow {
+                    port: lp.port,
+                    protocol: lp.protocol,
+                    address: lp.address.clone(),
+                    pid: p.pid,
+                    name: p.name.clone(),
+                    app: class.app.clone(),
+                    role: class.role,
+                    agent_root_pid: class.agent_root,
+                    container: p.extras.container.clone(),
+                    memory_bytes: p.memory_bytes,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        (a.port, a.protocol, &a.address, a.pid).cmp(&(b.port, b.protocol, &b.address, b.pid))
+    });
+    rows
 }
 
 /// JSON Schema (draft 2020-12) for the `--json` document.
@@ -319,6 +406,20 @@ fn sort_processes(procs: &mut [&ProcessInfo], sort: ExportSort) {
                 .cmp(&b.name.to_lowercase())
                 .then_with(|| a.pid.cmp(&b.pid))
         }),
+        ExportSort::Io => procs.sort_by(|a, b| {
+            b.extras
+                .io_rate_bytes
+                .unwrap_or(0)
+                .cmp(&a.extras.io_rate_bytes.unwrap_or(0))
+                .then_with(|| a.pid.cmp(&b.pid))
+        }),
+        ExportSort::Gpu => procs.sort_by(|a, b| {
+            b.extras
+                .gpu_memory_bytes
+                .unwrap_or(0)
+                .cmp(&a.extras.gpu_memory_bytes.unwrap_or(0))
+                .then_with(|| a.pid.cmp(&b.pid))
+        }),
     }
 }
 
@@ -350,6 +451,7 @@ mod tests {
                 read_bytes: 1,
                 write_bytes: 2,
             }),
+            extras: Default::default(),
         }
     }
 

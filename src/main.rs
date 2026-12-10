@@ -69,19 +69,21 @@ struct Cli {
     #[arg(long, value_name = "TEXT", requires = "json")]
     filter: Option<String>,
 
-    /// With --json: sort by memory (default), cpu or name.
+    /// With --json: sort by memory (default), cpu, name, io (disk rate) or
+    /// gpu (dedicated GPU memory).
     #[arg(
         long,
         value_name = "KEY",
         requires = "json",
         default_value = "memory",
-        value_parser = ["memory", "mem", "cpu", "name"]
+        value_parser = ["memory", "mem", "cpu", "name", "io", "gpu"]
     )]
     sort: String,
 
     /// With --json: also emit rolled-up groups: `app` (apps with their
-    /// helpers; coding agents with everything they spawned) or `user`.
-    #[arg(long, value_name = "BY", requires = "json", value_parser = ["app", "user"])]
+    /// helpers; coding agents with everything they spawned), `user` or
+    /// `container` (Linux).
+    #[arg(long, value_name = "BY", requires = "json", value_parser = ["app", "user", "container"])]
     group_by: Option<String>,
 
     /// With --json: omit command lines, which can contain secrets.
@@ -157,6 +159,30 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Plan, or with --confirm execute, a niceness change through the same
+    /// safe pipeline as `kill` (dry run, token, policy, audit).
+    ///
+    /// Needs "renice" in [agent] allowed_signals. Lowering niceness (raising
+    /// priority) also needs `allow_priority_raise = true`.
+    Renice {
+        /// Process to act on.
+        pid: u32,
+        /// New niceness, -20 (highest priority) to 19 (lowest).
+        #[arg(long, allow_hyphen_values = true, value_parser = clap::value_parser!(i8).range(-20..=19))]
+        nice: i8,
+        /// Include all descendants.
+        #[arg(long)]
+        tree: bool,
+        /// Execute, using the token printed by the dry run.
+        #[arg(long, value_name = "TOKEN")]
+        confirm: Option<String>,
+        /// Execute without a token (only when require_confirmation = false).
+        #[arg(long, conflicts_with = "confirm")]
+        yes: bool,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Sample the system and report findings (memory pressure, runaway CPU,
     /// leaks, zombies, heavy agents) with suggested next steps.
     Diagnose {
@@ -186,6 +212,16 @@ enum Command {
         /// Milliseconds between checks.
         #[arg(long, value_name = "MS", default_value_t = 1000)]
         interval_ms: u64,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List listening TCP/UDP sockets with their processes ("what is on
+    /// :3000?"). Exits 1 if --port is given and nothing listens on it.
+    Ports {
+        /// Only this port.
+        #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
         /// Machine-readable output.
         #[arg(long)]
         json: bool,
@@ -226,11 +262,29 @@ async fn main() -> Result<()> {
             confirm,
             yes,
             json,
-        }) => Some(agent_cli::kill(
+        }) => Some(agent_cli::run_action(
             &config,
-            agent_cli::KillArgs {
+            agent_cli::ActionArgs {
                 pid: *pid,
-                signal: signal.clone(),
+                action: actions::ActionKind::parse(signal).expect("clap validates --signal"),
+                tree: *tree,
+                confirm: confirm.clone(),
+                yes: *yes,
+                json: *json,
+            },
+        )?),
+        Some(Command::Renice {
+            pid,
+            nice,
+            tree,
+            confirm,
+            yes,
+            json,
+        }) => Some(agent_cli::run_action(
+            &config,
+            agent_cli::ActionArgs {
+                pid: *pid,
+                action: actions::ActionKind::Renice(*nice),
                 tree: *tree,
                 confirm: confirm.clone(),
                 yes: *yes,
@@ -254,6 +308,7 @@ async fn main() -> Result<()> {
             interval_ms,
             json,
         }) => Some(agent_cli::wait(until, *timeout_ms, *interval_ms, *json)?),
+        Some(Command::Ports { port, json }) => Some(agent_cli::ports(*port, *json)?),
         Some(Command::Actions { limit, json }) => {
             Some(agent_cli::list_actions(&config, *limit, *json)?)
         }

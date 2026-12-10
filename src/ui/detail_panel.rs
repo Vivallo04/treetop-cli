@@ -36,19 +36,6 @@ pub fn render(
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let has_history = history.is_some_and(|h| h.memory.len() > 1);
-    let chunks = if has_history && inner.height > 14 {
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(13), Constraint::Min(4)])
-            .split(inner)
-    } else {
-        Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(1), Constraint::Length(0)])
-            .split(inner)
-    };
-
     let mem_str = format_bytes(process.memory_bytes);
     let cmd_display = if process.command.is_empty() {
         "(none)".to_string()
@@ -56,7 +43,7 @@ pub fn render(
         truncate_unicode(&process.command, 60)
     };
 
-    let lines = vec![
+    let mut lines = vec![
         detail_line("PID", process.pid.to_string(), theme),
         detail_line("PPID", process.ppid.to_string(), theme),
         detail_line("Name", process.name.clone(), theme),
@@ -91,8 +78,13 @@ pub fn render(
             process
                 .io_stats
                 .map(|io| {
+                    let rate = process
+                        .extras
+                        .io_rate_bytes
+                        .map(|r| format!(" ({}/s)", format_bytes(r)))
+                        .unwrap_or_default();
                     format!(
-                        "R {} / W {}",
+                        "R {} / W {}{rate}",
                         format_bytes(io.read_bytes),
                         format_bytes(io.write_bytes)
                     )
@@ -103,6 +95,40 @@ pub fn render(
         detail_line("Status", process.status.to_string(), theme),
         detail_line("Children", process.children.len().to_string(), theme),
     ];
+    // v0.5 extras, shown only when there is something to show.
+    let ex = &process.extras;
+    if !ex.listening_ports.is_empty() {
+        let mut ports: Vec<String> = ex.listening_ports.iter().map(|p| p.short()).collect();
+        if ports.len() > 4 {
+            let more = ports.len() - 4;
+            ports.truncate(4);
+            ports.push(format!("+{more}"));
+        }
+        lines.push(detail_line("Ports", ports.join(", "), theme));
+    }
+    if let Some(c) = &ex.container {
+        lines.push(detail_line(
+            "Container",
+            format!("{} ({})", c.label(), c.runtime),
+            theme,
+        ));
+    }
+    if let Some(gpu) = ex.gpu_memory_bytes.filter(|b| *b > 0) {
+        lines.push(detail_line("GPU mem", format_bytes(gpu), theme));
+    }
+
+    let has_history = history.is_some_and(|h| h.memory.len() > 1);
+    let chunks = if has_history && inner.height > lines.len() as u16 + 1 {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(lines.len() as u16), Constraint::Min(4)])
+            .split(inner)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(0)])
+            .split(inner)
+    };
 
     let paragraph = Paragraph::new(lines);
     frame.render_widget(paragraph, chunks[0]);

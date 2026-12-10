@@ -5,14 +5,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
-use crate::format::{format_bytes, truncate_unicode};
+use crate::format::truncate_unicode;
 use crate::ui::theme::Theme;
 
 #[derive(Debug, Clone)]
 pub struct SelectionInfo {
     pub pid: u32,
     pub name: String,
-    pub memory_bytes: u64,
+    /// Size of the selection, already formatted for the current metric.
+    pub value: String,
 }
 
 pub fn render(frame: &mut Frame, area: Rect, selected: Option<SelectionInfo>, theme: &Theme) {
@@ -37,7 +38,7 @@ fn format_selection_line(selection: SelectionInfo, width: usize) -> String {
     }
 
     let pid_prefix = format!("[{}] ", selection.pid);
-    let mut memory = format_bytes(selection.memory_bytes);
+    let mut memory = selection.value;
     if memory.width() > width {
         memory = truncate_unicode(&memory, width);
         let pad = width.saturating_sub(memory.width());
@@ -68,6 +69,7 @@ fn format_selection_line(selection: SelectionInfo, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::format_bytes;
 
     #[test]
     fn keeps_memory_right_aligned() {
@@ -75,7 +77,7 @@ mod tests {
             SelectionInfo {
                 pid: 1234,
                 name: "Very Long Process Name".to_string(),
-                memory_bytes: 1_234_567_890,
+                value: format_bytes(1_234_567_890),
             },
             30,
         );
@@ -88,7 +90,7 @@ mod tests {
             SelectionInfo {
                 pid: 42,
                 name: "firefox".to_string(),
-                memory_bytes: 512_000_000,
+                value: format_bytes(512_000_000),
             },
             40,
         );

@@ -51,14 +51,15 @@ If `treetop` is not on the agent's `PATH`, use the absolute path to the binary.
 | Tool | What it returns |
 |---|---|
 | `system_overview` | Memory, swap, CPU, load and the biggest apps / agent groups. Start here. |
-| `top_processes` | Biggest processes by memory, CPU or name; optional `group_by` (`app`, `user`). |
-| `list_groups` | Rollups: apps with their helpers, coding agents with everything they spawned, or users. |
+| `top_processes` | Biggest processes by memory, CPU, name, disk I/O rate (`io`) or GPU memory (`gpu`); optional `group_by` (`app`, `user`, `container`). |
+| `list_groups` | Rollups: apps with their helpers, coding agents with everything they spawned, users, or containers (Linux). |
 | `find_processes` | Case-insensitive search on name and command line. |
 | `process_detail` | One process: stats, app, role, owning agent, ancestors and children. |
 | `process_tree` | Nested descendants with subtree memory, largest first. |
-| `diagnose` | Findings with severity, PIDs and a suggested next step: memory/swap pressure, runaway CPU, memory growth, zombies, duplicate dev servers, heavy agent trees. |
-| `plan_action` | Dry run of terminating (`term`) or force-killing (`kill`) a process, optionally with its descendants. Returns targets, protected processes skipped, memory freed, whether policy allows it, and a token. Changes nothing. |
-| `execute_action` | Executes a plan. Needs the token and the same `pid`, `signal` and `include_children`. Annotated `destructiveHint: true`. |
+| `find_port` | Which process listens on a port ("what is on :3000?"), or every listening socket. Returns pid, name, app, role, owning agent and container. |
+| `diagnose` | Findings with severity, PIDs and a suggested next step: memory/swap pressure, runaway CPU, memory growth, zombies, duplicate dev servers (with ports), heavy agent trees, heavy containers, idle local LLM runtimes. |
+| `plan_action` | Dry run of terminating (`action: term`), force-killing (`kill`) or renicing (`renice` with `nice`) a process, optionally with its descendants. Returns targets (with their container), protected processes skipped, memory freed, notes, whether policy allows it, and a token. Changes nothing. |
+| `execute_action` | Executes a plan. Needs the token and the same `pid`, `action` (and `nice`) and `include_children`. Annotated `destructiveHint: true`. |
 | `recent_actions` | Audit log of plans and executions (agents and TUI), pending plans, and the current policy. |
 
 Everything except `execute_action` is annotated `readOnlyHint: true`.
@@ -149,3 +150,10 @@ breaking change; new optional fields can appear within a version. Use
 
 The same app view is available in the TUI: press `g`. Kill and zoom are
 disabled there, because a tile stands for many processes.
+
+## Modern workloads (v0.5)
+
+- **Ports.** Prefer `find_port` (or `treetop ports --port N --json`) to `lsof`/`netstat`: it works the same on Linux, macOS and Windows and tells you which app or agent owns the listener.
+- **Containers.** On Linux each process carries `container: {runtime, id, name}`. When a plan's targets run in a container, its `notes` say so: stop the container with its runtime instead of killing processes inside it. On macOS and Windows containers run inside a VM and `container` is `null`.
+- **GPU and local models.** `gpu_memory_bytes` is set where the platform reports it (NVIDIA on Linux/Windows, AMD/Intel on Linux); `null` means unknown, not zero. Processes like `ollama serve` or `llama-server` have `role: "llm_runtime"`; `diagnose` reports one that holds ≥2 GB while idle.
+- **Renice before kill.** A runaway build or test run can often be slowed instead of killed: plan `action: renice` with `nice: 10`. The user must list `"renice"` in `allowed_signals`; lowering niceness (raising priority) also needs `allow_priority_raise = true`.

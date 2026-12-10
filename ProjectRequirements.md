@@ -875,18 +875,18 @@ Goal: an agent can fix a problem it found, within limits the user set.
   - [x] `[agent]` policy in config: `allow_actions` (off by default), `allowed_signals` (`term` by default), `max_actions_per_minute`, `require_confirmation`, `token_ttl_secs`, `protected`, `audit_log`
   - [x] Audit log (JSON lines) of every plan and execution, from agents and from TUI kills; `treetop actions`, MCP `recent_actions`
   - [x] SIGTERM is never silently escalated to SIGKILL (was the case in v0.2's kill path)
-  - [ ] `renice`/priority — deferred to v0.5 (needs per-platform privilege handling)
+  - [x] `renice`/priority — moved to v0.5 and done there
 - [x] `treetop diagnose` / MCP `diagnose`: findings with severity, PIDs and a suggested next step — memory and swap pressure, runaway CPU, memory growth (possible leak), zombies, duplicate dev servers, heavy coding-agent trees, dominant apps; `--fail-on` for scripts
 - [x] `treetop wait --until COND` (repeatable): `mem<70%`, `swap`, `cpu`, `gone:PID`, `running:NAME`, `pid-mem:PID<500MB`, `pid-cpu:PID<5%`; exit 0 met, 124 timeout, 2 bad condition
 - [x] TUI agent activity overlay (`a`): policy state, health findings, plans awaiting confirmation, recent actions
 
 ### v0.5 — "Modern workloads"
 Goal: see what actually dominates developer machines today.
-- [ ] GPU / VRAM per process: NVIDIA (NVML), Apple Silicon unified memory; local LLM runtimes (Ollama, llama.cpp, vLLM) recognised
-- [ ] Containers: Docker / Podman / dev containers / cgroup v2 grouping, in TUI, JSON and MCP
-- [ ] Listening ports per process ("what is on :3000?") in detail panel, JSON and MCP `find_port`
-- [ ] Treemap size metric switch: memory, CPU, VRAM, I/O
-- [ ] Safe `renice` / priority action (carried over from v0.4)
+- [x] GPU / VRAM per process: NVIDIA (NVML, Linux/Windows), AMD/Intel (DRM fdinfo, Linux); macOS has no per-process VRAM API (unified memory is already resident memory). Local LLM runtimes (Ollama, llama.cpp, vLLM, LM Studio, …) recognised as `llm_runtime`; `diagnose` flags idle ones holding memory
+- [x] Containers (Linux): Docker / Podman / Kubernetes / LXC / nspawn from cgroup v1/v2, named via the Docker/Podman socket; in TUI (`g`), JSON (`--group-by container`) and MCP; `heavy_container` finding; plans suggest stopping the container. Dev containers on macOS/Windows run in a VM and are not visible to the host
+- [x] Listening ports per process on Linux/macOS/Windows ("what is on :3000?") in detail panel, JSON, `treetop ports` and MCP `find_port`
+- [x] Treemap size metric switch (`m`): memory, CPU, disk I/O rate, GPU memory; `--sort io|gpu`
+- [x] Safe `renice` / priority action through the plan/token/policy/audit pipeline (carried over from v0.4)
 
 ### v1.0 — "Stable & everywhere"
 - [ ] Schema v1 and MCP tool names frozen; compatibility promise documented

@@ -1,4 +1,5 @@
-//! CLI front ends for the agent subcommands: kill, diagnose, wait, actions.
+//! CLI front ends for the agent subcommands: kill, renice, diagnose, wait,
+//! actions, ports.
 //!
 //! Exit codes: 0 success; 1 refused or failed (policy, token, protected,
 //! signal error, or `--fail-on` threshold reached); 2 usage error (clap);
@@ -16,9 +17,9 @@ use crate::diagnose::{self, Severity};
 use crate::system::collector::Collector;
 use crate::wait::Condition;
 
-pub struct KillArgs {
+pub struct ActionArgs {
     pub pid: u32,
-    pub signal: String,
+    pub action: ActionKind,
     pub tree: bool,
     pub confirm: Option<String>,
     pub yes: bool,
@@ -55,8 +56,9 @@ fn report_error(e: &ActionError, as_json: bool) -> Result<i32> {
     Ok(1)
 }
 
-pub fn kill(config: &Config, args: KillArgs) -> Result<i32> {
-    let action = ActionKind::parse(&args.signal).expect("clap validates --signal");
+/// `treetop kill` and `treetop renice`: dry run, or execute with a token.
+pub fn run_action(config: &Config, args: ActionArgs) -> Result<i32> {
+    let action = args.action;
     let mut collector = Collector::new();
     let snap = collector.refresh();
     let guard = Guard {
@@ -85,32 +87,46 @@ pub fn kill(config: &Config, args: KillArgs) -> Result<i32> {
             print_json(&plan)?;
             return Ok(0);
         }
-        let verb = match action {
-            ActionKind::Terminate => "terminate",
-            ActionKind::Kill => "force-kill",
+        let freeing = if matches!(action, ActionKind::Renice(_)) {
+            String::new()
+        } else {
+            format!(", freeing up to {}", mb(plan.memory_freed_bytes))
         };
         println!(
-            "DRY RUN: would {verb} {} process(es), freeing up to {}",
+            "DRY RUN: would {} {} process(es){freeing}",
+            action.describe(),
             plan.targets.len(),
-            mb(plan.memory_freed_bytes)
         );
         for t in &plan.targets {
-            println!("  {:>7}  {:<24} {:>10}", t.pid, t.name, mb(t.memory_bytes));
+            let extra = match (&t.nice, &t.container) {
+                (Some(n), _) if matches!(action, ActionKind::Renice(_)) => format!("  nice {n}"),
+                (_, Some(c)) => format!("  container {c}"),
+                _ => String::new(),
+            };
+            println!(
+                "  {:>7}  {:<24} {:>10}{extra}",
+                t.pid,
+                t.name,
+                mb(t.memory_bytes)
+            );
         }
         for b in &plan.blocked {
             println!("  {:>7}  {:<24} skipped: {}", b.pid, b.name, b.reason);
+        }
+        for n in &plan.notes {
+            println!("\nNote: {n}");
         }
         match (&plan.policy_error, &plan.token) {
             (Some(err), _) => println!("\nNot allowed: {err}"),
             (None, Some(tok)) => {
                 let tree = if args.tree { " --tree" } else { "" };
-                let sig = if action == ActionKind::Kill {
-                    " --signal kill"
-                } else {
-                    ""
+                let cmd = match action {
+                    ActionKind::Terminate => "kill".to_string(),
+                    ActionKind::Kill => "kill --signal kill".to_string(),
+                    ActionKind::Renice(n) => format!("renice --nice {n}"),
                 };
                 println!(
-                    "\nTo execute within {}s:\n  treetop kill {}{tree}{sig} --confirm {tok}",
+                    "\nTo execute within {}s:\n  treetop {cmd} {}{tree} --confirm {tok}",
                     config.agent.token_ttl_secs, args.pid
                 );
             }
@@ -139,12 +155,16 @@ pub fn kill(config: &Config, args: KillArgs) -> Result<i32> {
                     let mark = if o.ok { "ok  " } else { "FAIL" };
                     println!("{mark} {:>7} {:<24} {}", o.pid, o.name, o.message);
                 }
-                println!(
-                    "{} succeeded, {} failed, up to {} freed",
-                    result.succeeded,
-                    result.failed,
-                    mb(result.memory_freed_bytes)
-                );
+                if matches!(action, ActionKind::Renice(_)) {
+                    println!("{} succeeded, {} failed", result.succeeded, result.failed);
+                } else {
+                    println!(
+                        "{} succeeded, {} failed, up to {} freed",
+                        result.succeeded,
+                        result.failed,
+                        mb(result.memory_freed_bytes)
+                    );
+                }
             }
             Ok(code)
         }
@@ -293,4 +313,60 @@ pub fn list_actions(config: &Config, limit: usize, as_json: bool) -> Result<i32>
         );
     }
     Ok(0)
+}
+
+pub fn ports(port: Option<u16>, as_json: bool) -> Result<i32> {
+    let mut collector = Collector::new();
+    let snap = collector.refresh();
+    let rows = crate::export::port_rows(&snap, port);
+    let code = if port.is_some() && rows.is_empty() {
+        1
+    } else {
+        0
+    };
+    if as_json {
+        print_json(&json!({ "port": port, "listening": rows }))?;
+        return Ok(code);
+    }
+    if rows.is_empty() {
+        match port {
+            Some(p) => println!("nothing visible is listening on port {p}"),
+            None => println!("no listening sockets visible"),
+        }
+        return Ok(code);
+    }
+    println!(
+        "{:>6}  {:<5} {:<16} {:>7}  {:<20} {:<16} {:>9}",
+        "port", "proto", "address", "pid", "name", "app / role", "memory"
+    );
+    for r in &rows {
+        let proto = match r.protocol {
+            crate::system::ports::Protocol::Tcp => "tcp",
+            crate::system::ports::Protocol::Udp => "udp",
+        };
+        let mut what = r.app.clone();
+        if let Some(role) = r.role {
+            what = format!(
+                "{what} ({})",
+                serde_json::to_value(role)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default()
+            );
+        }
+        if let Some(c) = &r.container {
+            what = format!("{what} [{}]", c.label());
+        }
+        println!(
+            "{:>6}  {:<5} {:<16} {:>7}  {:<20} {:<16} {:>9}",
+            r.port,
+            proto,
+            r.address,
+            r.pid,
+            r.name.chars().take(20).collect::<String>(),
+            what,
+            mb(r.memory_bytes)
+        );
+    }
+    Ok(code)
 }
