@@ -193,32 +193,55 @@ fn renice_is_refused_until_allowed_then_goes_through_plan_and_token() {
         plan["policy_error"].as_str().unwrap().contains("renice"),
         "{plan}"
     );
+    // CI runners may start processes at a non-zero niceness (macOS runners
+    // use -10), so work relative to what the dry run reports.
+    let base = plan["targets"][0]["nice"].as_i64().unwrap_or(0);
+    assert!(base <= 12, "test needs headroom above nice {base}");
+    let (lower, other) = ((base + 5).to_string(), (base + 7).to_string());
+    let raise = (base - 5).max(-20).to_string();
 
     let env = Env::new(
         "renice",
         "allow_actions = true\nallowed_signals = ['term', 'renice']",
     );
     // Raising priority is refused by default.
-    let (_, raise) = env.json(&["renice", &pid, "--nice", "-5", "--json"]);
+    let (_, raised) = env.json(&["renice", &pid, "--nice", &raise, "--json"]);
     assert!(
-        raise["policy_error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("allow_priority_raise"),
-        "{raise}"
+        base == -20
+            || raised["policy_error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("allow_priority_raise"),
+        "{raised}"
     );
 
-    let (_, plan) = env.json(&["renice", &pid, "--nice", "5", "--json"]);
+    let (_, plan) = env.json(&["renice", &pid, "--nice", &lower, "--json"]);
     assert_eq!(plan["allowed"], true, "{plan}");
-    assert_eq!(plan["action"]["renice"], 5);
+    assert_eq!(plan["action"]["renice"], base + 5);
     assert_eq!(plan["memory_freed_bytes"], 0);
     let token = plan["token"].as_str().unwrap().to_string();
 
     // The token is bound to the niceness.
-    let (code, err) = env.json(&["renice", &pid, "--nice", "7", "--confirm", &token, "--json"]);
+    let (code, err) = env.json(&[
+        "renice",
+        &pid,
+        "--nice",
+        &other,
+        "--confirm",
+        &token,
+        "--json",
+    ]);
     assert_eq!((code, err["error"]["kind"].as_str()), (1, Some("token")));
 
-    let (code, result) = env.json(&["renice", &pid, "--nice", "5", "--confirm", &token, "--json"]);
+    let (code, result) = env.json(&[
+        "renice",
+        &pid,
+        "--nice",
+        &lower,
+        "--confirm",
+        &token,
+        "--json",
+    ]);
     assert_eq!(code, 0, "{result}");
     assert_eq!(result["succeeded"], 1, "{result}");
 
@@ -231,7 +254,7 @@ fn renice_is_refused_until_allowed_then_goes_through_plan_and_token() {
             .unwrap()
             .parse()
             .unwrap();
-        assert_eq!(nice, 5);
+        assert_eq!(i64::from(nice), base + 5);
     }
     assert!(
         v.try_wait().unwrap().is_none(),
