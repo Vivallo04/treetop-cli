@@ -270,6 +270,7 @@ pub struct App {
     /// Where kills are recorded; None disables auditing (tests).
     pub audit: Option<AuditLog>,
     pub agent_actions_enabled: bool,
+    pub tui_approval: bool,
     /// Agent activity overlay contents, refreshed while it is open.
     pub activity: Option<ActivityView>,
     /// Agent requests waiting for approval in the TUI (status bar pill).
@@ -279,6 +280,8 @@ pub struct App {
 /// What the agent activity overlay shows.
 pub struct ActivityView {
     pub agent_actions_enabled: bool,
+    /// `[agent] approval = "tui"`: agent executions wait for you here.
+    pub tui_approval: bool,
     pub audit_path: Option<String>,
     pub entries: Vec<AuditEntry>,
     pub pending: Vec<AuditEntry>,
@@ -315,6 +318,7 @@ impl App {
         let keybinds = ResolvedKeybinds::from_config(&config.keybinds);
         let audit = Some(AuditLog::from_policy(&config.agent));
         let agent_actions_enabled = config.agent.allow_actions;
+        let tui_approval = config.agent.needs_approval();
 
         App {
             running: true,
@@ -352,6 +356,7 @@ impl App {
             metric: SizeMetric::from_str_config(&config.general.size_metric),
             audit,
             agent_actions_enabled,
+            tui_approval,
             activity: None,
             pending_approvals: 0,
         }
@@ -384,6 +389,7 @@ impl App {
             crate::diagnose::analyse(std::slice::from_ref(&self.snapshot), 0, std::process::id());
         self.activity = Some(ActivityView {
             agent_actions_enabled: self.agent_actions_enabled,
+            tui_approval: self.tui_approval,
             audit_path: self.audit.as_ref().map(|a| a.path.display().to_string()),
             entries: entries.into_iter().skip(skip).collect(),
             pending,
@@ -439,17 +445,12 @@ impl App {
         let nice = (base + 5).min(19) as i8;
         let result = crate::system::kill::set_niceness(pid, nice);
         if let Some(audit) = &self.audit {
-            let mem = self
-                .snapshot
-                .process_tree
-                .processes
-                .get(&pid)
-                .map_or(0, |p| p.memory_bytes);
+            // A renice frees no memory.
             audit.append(&AuditEntry::tui_action(
                 ActionKind::Renice(nice),
                 pid,
                 &name,
-                mem,
+                0,
                 result.is_ok(),
             ));
         }
@@ -1365,6 +1366,7 @@ mod tests {
             metric: SizeMetric::Memory,
             audit: None,
             agent_actions_enabled: false,
+            tui_approval: false,
             activity: None,
             pending_approvals: 0,
         };

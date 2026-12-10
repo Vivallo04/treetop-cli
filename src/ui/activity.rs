@@ -36,15 +36,17 @@ fn entry_line<'a>(e: &AuditEntry, theme: &Theme) -> Line<'a> {
     } else {
         ("executed", theme.status_ok)
     };
-    let extra = if e.event != "executed" {
-        format!("{} target(s), {}", e.targets, mb(e.memory_bytes))
-    } else {
-        format!(
-            "{}/{} ok, {} freed",
-            e.succeeded,
-            e.targets,
-            mb(e.memory_bytes)
-        )
+    // A renice frees nothing: show the new niceness instead.
+    let effect = match e.action {
+        crate::actions::ActionKind::Renice(n) => format!("nice {n}"),
+        _ => mb(e.memory_bytes),
+    };
+    let extra = match (e.event.as_str(), e.action) {
+        ("executed", crate::actions::ActionKind::Renice(_)) => {
+            format!("{}/{} ok, {effect}", e.succeeded, e.targets)
+        }
+        ("executed", _) => format!("{}/{} ok, {effect} freed", e.succeeded, e.targets),
+        _ => format!("{} target(s), {effect}", e.targets),
     };
     Line::from(vec![
         Span::styled(
@@ -89,7 +91,12 @@ pub fn render(frame: &mut Frame, area: Rect, view: &ActivityView, theme: &Theme)
 fn build_lines<'a>(view: &ActivityView, theme: &Theme, recent: usize) -> Vec<Line<'a>> {
     let mut lines: Vec<Line> = Vec::new();
 
-    let (policy, color) = if view.agent_actions_enabled {
+    let (policy, color) = if view.agent_actions_enabled && view.tui_approval {
+        (
+            "agent actions ENABLED (plan -> approve here)",
+            theme.status_ok,
+        )
+    } else if view.agent_actions_enabled {
         ("agent actions ENABLED (plan -> confirm)", theme.status_ok)
     } else {
         (

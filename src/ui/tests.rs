@@ -464,6 +464,7 @@ fn activity_overlay_fits_small_terminals_by_dropping_old_entries() {
         .map(|i| AuditEntry::tui_action(ActionKind::Terminate, 100 + i, "worker", 1 << 20, true))
         .collect();
     let view = ActivityView {
+        tui_approval: false,
         agent_actions_enabled: false,
         audit_path: Some("/tmp/audit.jsonl".into()),
         entries,

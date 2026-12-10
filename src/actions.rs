@@ -884,17 +884,21 @@ fn load_or_create_secret_at(path: &std::path::Path) -> Option<Vec<u8>> {
 /// Recent dry runs whose tokens have not expired (shown in the TUI).
 pub fn pending_plans(entries: &[AuditEntry]) -> Vec<&AuditEntry> {
     let now = now_unix();
-    let executed: HashMap<u32, u64> = entries
+    // Executed, or handed to the human for approval (listed separately).
+    let mut moved_on: HashMap<u32, u64> = HashMap::new();
+    for e in entries
         .iter()
-        .filter(|e| e.event == "executed")
-        .map(|e| (e.root_pid, e.ts_unix))
-        .collect();
+        .filter(|e| e.event == "executed" || e.event == "awaiting_approval")
+    {
+        let ts = moved_on.entry(e.root_pid).or_insert(0);
+        *ts = (*ts).max(e.ts_unix);
+    }
     entries
         .iter()
         .filter(|e| {
             e.event == "planned"
                 && e.expires_at_unix.is_some_and(|x| x >= now)
-                && executed.get(&e.root_pid).is_none_or(|ts| *ts < e.ts_unix)
+                && moved_on.get(&e.root_pid).is_none_or(|ts| *ts < e.ts_unix)
         })
         .collect()
 }
@@ -1417,6 +1421,11 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(pending_plans(&entries).len(), 1);
         assert_eq!(audit.executed_since(0), 0);
+        // Once handed to the human it is listed under approvals instead.
+        let mut waiting = AuditEntry::awaiting(Actor::Mcp, &plan, "abc");
+        waiting.ts_unix += 1;
+        audit.append(&waiting);
+        assert!(pending_plans(&audit.tail(10)).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
