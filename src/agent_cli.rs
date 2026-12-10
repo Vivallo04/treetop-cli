@@ -342,6 +342,8 @@ pub fn wait(
 }
 
 pub fn list_actions(config: &Config, limit: usize, as_json: bool) -> Result<i32> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
     let audit = AuditLog::from_policy(&config.agent);
     let entries = audit.tail(limit);
     if as_json {
@@ -352,7 +354,8 @@ pub fn list_actions(config: &Config, limit: usize, as_json: bool) -> Result<i32>
         }))?;
         return Ok(0);
     }
-    println!(
+    let _ = writeln!(
+        out,
         "audit log: {}  (agent actions {})",
         audit.path.display(),
         if config.agent.allow_actions {
@@ -362,14 +365,16 @@ pub fn list_actions(config: &Config, limit: usize, as_json: bool) -> Result<i32>
         }
     );
     if entries.is_empty() {
-        println!("no actions recorded");
+        let _ = writeln!(out, "no actions recorded");
     }
-    println!(
+    let _ = writeln!(
+        out,
         "{:>8}  {:<5} {:<8} {:<4} {:>7}  {:<20} {:>7}  {:>4}  {:>10}",
         "when", "actor", "event", "sig", "pid", "name", "targets", "ok", "memory"
     );
     for e in &entries {
-        println!(
+        let _ = writeln!(
+            out,
             "{:>8}  {:<5} {:<8} {:<4} {:>7}  {:<20} {:>7}  {:>4}  {:>10}",
             actions::ago(e.ts_unix),
             format!("{:?}", e.actor).to_lowercase(),
@@ -386,6 +391,7 @@ pub fn list_actions(config: &Config, limit: usize, as_json: bool) -> Result<i32>
             mb(e.memory_bytes)
         );
     }
+    emit(&out)?;
     Ok(0)
 }
 
@@ -451,6 +457,8 @@ pub fn agents(as_json: bool) -> Result<i32> {
 }
 
 pub fn ports(port: Option<u16>, as_json: bool) -> Result<i32> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
     let mut collector = Collector::new();
     let snap = collector.refresh();
     let rows = crate::export::port_rows(&snap, port);
@@ -465,12 +473,18 @@ pub fn ports(port: Option<u16>, as_json: bool) -> Result<i32> {
     }
     if rows.is_empty() {
         match port {
-            Some(p) => println!("nothing visible is listening on port {p}"),
-            None => println!("no listening sockets visible"),
+            Some(p) => {
+                let _ = writeln!(out, "nothing visible is listening on port {p}");
+            }
+            None => {
+                let _ = writeln!(out, "no listening sockets visible");
+            }
         }
+        emit(&out)?;
         return Ok(code);
     }
-    println!(
+    let _ = writeln!(
+        out,
         "{:>6}  {:<5} {:<16} {:>7}  {:<16} {:<24} {:>9}",
         "port", "proto", "address", "pid", "name", "app / role", "memory"
     );
@@ -492,7 +506,8 @@ pub fn ports(port: Option<u16>, as_json: bool) -> Result<i32> {
         if let Some(c) = &r.container {
             what = format!("{what} [{}]", c.label());
         }
-        println!(
+        let _ = writeln!(
+            out,
             "{:>6}  {:<5} {:<16} {:>7}  {:<16} {:<24} {:>9}",
             r.port,
             proto,
@@ -503,5 +518,6 @@ pub fn ports(port: Option<u16>, as_json: bool) -> Result<i32> {
             mb(r.memory_bytes)
         );
     }
+    emit(&out)?;
     Ok(code)
 }

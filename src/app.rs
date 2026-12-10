@@ -31,6 +31,7 @@ pub struct ResolvedKeybinds {
     pub filter: KeyCode,
     pub kill: KeyCode,
     pub force_kill: KeyCode,
+    pub renice: KeyCode,
     pub cycle_color: KeyCode,
     pub cycle_theme: KeyCode,
     pub toggle_detail: KeyCode,
@@ -51,6 +52,7 @@ impl ResolvedKeybinds {
             filter: parse_key(&kb.filter).unwrap_or(KeyCode::Char('/')),
             kill: parse_key(&kb.kill).unwrap_or(KeyCode::Char('k')),
             force_kill: parse_key(&kb.force_kill).unwrap_or(KeyCode::Char('K')),
+            renice: parse_key(&kb.renice).unwrap_or(KeyCode::Char('n')),
             cycle_color: parse_key(&kb.cycle_color).unwrap_or(KeyCode::Char('c')),
             cycle_theme: parse_key(&kb.cycle_theme).unwrap_or(KeyCode::Char('t')),
             toggle_detail: parse_key(&kb.toggle_detail).unwrap_or(KeyCode::Char('d')),
@@ -72,6 +74,7 @@ impl ResolvedKeybinds {
             (key_label(self.filter), "Filter processes"),
             (key_label(self.kill), "Kill process (SIGTERM)"),
             (key_label(self.force_kill), "Force kill (SIGKILL)"),
+            (key_label(self.renice), "Lower priority (nice +5)"),
             (key_label(self.cycle_color), "Cycle color mode"),
             (key_label(self.cycle_theme), "Cycle theme"),
             (key_label(self.toggle_detail), "Toggle detail panel"),
@@ -416,6 +419,49 @@ impl App {
         self.rebuild_activity();
     }
 
+    /// Lower a process's priority by 5 (to at most 19), audited like a kill.
+    fn renice_selected(&mut self, pid: u32) {
+        let name = self
+            .snapshot
+            .process_tree
+            .processes
+            .get(&pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| pid.to_string());
+        let known = crate::system::kill::current_niceness(pid);
+        let base = known.unwrap_or(0);
+        if base >= 19 {
+            self.set_status(&format!(
+                "{name} is already at the lowest priority (nice 19)"
+            ));
+            return;
+        }
+        let nice = (base + 5).min(19) as i8;
+        let result = crate::system::kill::set_niceness(pid, nice);
+        if let Some(audit) = &self.audit {
+            let mem = self
+                .snapshot
+                .process_tree
+                .processes
+                .get(&pid)
+                .map_or(0, |p| p.memory_bytes);
+            audit.append(&AuditEntry::tui_action(
+                ActionKind::Renice(nice),
+                pid,
+                &name,
+                mem,
+                result.is_ok(),
+            ));
+        }
+        match result {
+            Ok(_) => self.set_status(&match known {
+                Some(was) => format!("Niced {name} to {nice} (was {was})"),
+                None => format!("Niced {name} to {nice}"),
+            }),
+            Err(e) => self.set_status(&e),
+        }
+    }
+
     fn audit_tui_kill(&self, action: ActionKind, pid: u32, result: &KillResult) {
         let Some(audit) = &self.audit else { return };
         let (name, mem) = self
@@ -426,7 +472,7 @@ impl App {
             .map(|p| (p.name.clone(), p.memory_bytes))
             .unwrap_or_default();
         let ok = matches!(result, KillResult::Success(..));
-        audit.append(&AuditEntry::tui_kill(action, pid, &name, mem, ok));
+        audit.append(&AuditEntry::tui_action(action, pid, &name, mem, ok));
     }
 
     pub fn refresh_data(&mut self) {
@@ -557,6 +603,7 @@ impl App {
             .map(|(key, (label, value, count, top_pid, _))| {
                 let item = TreemapItem {
                     pid: top_pid,
+                    synthetic: false,
                     label: if count > 1 {
                         format!("{label} ×{count}")
                     } else {
@@ -613,6 +660,7 @@ impl App {
                 })
                 .map(|p| TreemapItem {
                     pid: p.pid,
+                    synthetic: false,
                     label: p.name.clone(),
                     value: subtree.get(&p.pid).copied().unwrap_or(metric.value(p)),
                 })
@@ -630,6 +678,7 @@ impl App {
                 })
                 .map(|p| TreemapItem {
                     pid: p.pid,
+                    synthetic: false,
                     label: p.name.clone(),
                     value: metric.value(p),
                 })
@@ -654,6 +703,7 @@ impl App {
                 let containers: u64 = items.iter().map(|it| it.value).sum();
                 items.push(TreemapItem {
                     pid: 0,
+                    synthetic: true,
                     label: format!("host: {} (not to scale)", self.metric.format(host.value)),
                     value: if containers > 0 {
                         host.value.min(containers)
@@ -723,6 +773,7 @@ impl App {
             let capped_value = other_value.min(max_visible_value);
             items.push(TreemapItem {
                 pid: 0,
+                synthetic: true,
                 label: format!(
                     "Other ({} procs, {})",
                     other_count,
@@ -808,6 +859,13 @@ impl App {
         if code == kb.force_kill {
             return if let Some(pid) = self.selected_pid() {
                 Action::ForceKill(pid)
+            } else {
+                Action::None
+            };
+        }
+        if code == kb.renice {
+            return if let Some(pid) = self.selected_pid() {
+                Action::Renice(pid)
             } else {
                 Action::None
             };
@@ -944,6 +1002,9 @@ impl App {
             Action::Kill(_) | Action::ForceKill(_) if self.group_view => {
                 self.set_status("App view: press g for process view to kill a process");
             }
+            Action::Renice(_) if self.group_view => {
+                self.set_status("App view: press g for process view to renice a process");
+            }
             Action::CycleMetric => {
                 let gpu = self
                     .snapshot
@@ -987,6 +1048,11 @@ impl App {
                     let result = kill_process(self.collector.system(), pid, sysinfo::Signal::Kill);
                     self.audit_tui_kill(ActionKind::Kill, pid, &result);
                     self.set_kill_status(result);
+                }
+            }
+            Action::Renice(pid) => {
+                if pid != 0 {
+                    self.renice_selected(pid);
                 }
             }
             Action::ToggleHelp => {
@@ -1198,6 +1264,7 @@ impl App {
                     Some(old_rect) => TreemapRect {
                         rect: old_rect.rect.lerp(&new_rect.rect, t),
                         pid: new_rect.pid,
+                        synthetic: new_rect.synthetic,
                         label: new_rect.label.clone(),
                         value: new_rect.value,
                     },
@@ -1406,7 +1473,7 @@ mod tests {
             .unwrap()
             .as_secs();
         for (pid, id) in [(41u32, "aaaa"), (42, "bbbb")] {
-            let mut e = AuditEntry::tui_kill(ActionKind::Terminate, pid, "worker", 1 << 20, true);
+            let mut e = AuditEntry::tui_action(ActionKind::Terminate, pid, "worker", 1 << 20, true);
             e.actor = crate::actions::Actor::Mcp;
             e.event = "awaiting_approval".into();
             e.approval_id = Some(id.into());

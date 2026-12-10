@@ -742,7 +742,7 @@ impl AuditEntry {
     }
 
     /// A direct (non-agent) action from the TUI.
-    pub fn tui_kill(action: ActionKind, pid: u32, name: &str, mem: u64, ok: bool) -> Self {
+    pub fn tui_action(action: ActionKind, pid: u32, name: &str, mem: u64, ok: bool) -> Self {
         Self {
             ts_unix: now_unix(),
             actor: Actor::Tui,

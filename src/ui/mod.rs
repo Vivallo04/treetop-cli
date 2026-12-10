@@ -123,7 +123,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let selected = if app.group_view {
         app.layout_rects
             .get(app.selected_index)
-            .filter(|r| r.pid != 0)
+            .filter(|r| !r.synthetic)
             .map(|r| selection_bar::SelectionInfo {
                 pid: r.pid,
                 name: r.label.clone(),

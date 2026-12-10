@@ -13,6 +13,8 @@ pub enum Action {
     Navigate(Direction),
     Kill(u32),
     ForceKill(u32),
+    /// Lower a process's priority by 5 (nice +5).
+    Renice(u32),
     EnterFilterMode,
     ExitFilterMode,
     ClearFilter,

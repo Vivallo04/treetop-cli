@@ -1,6 +1,9 @@
 #[derive(Clone, Debug)]
 pub struct TreemapItem {
     pub pid: u32,
+    /// Not a real process: "Other", or the capped host tile in the
+    /// containers view.
+    pub synthetic: bool,
     pub label: String,
     pub value: u64,
 }
@@ -46,6 +49,7 @@ impl LayoutRect {
 pub struct TreemapRect {
     pub rect: LayoutRect,
     pub pid: u32,
+    pub synthetic: bool,
     pub label: String,
     pub value: u64,
 }

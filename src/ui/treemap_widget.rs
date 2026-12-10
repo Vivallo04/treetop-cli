@@ -155,7 +155,8 @@ impl<'a> Widget for TreemapWidget<'a> {
                 let value_y = label_y + 1;
                 // Synthetic tiles (pid 0: Other, capped host) carry their
                 // real total in the label; their area is not to scale.
-                if trect.pid != 0 && value_y < term_rect.y + term_rect.height && label_max_w >= 8 {
+                if !trect.synthetic && value_y < term_rect.y + term_rect.height && label_max_w >= 8
+                {
                     let value_str = self.metric.format(trect.value);
                     let value = truncate_unicode(&value_str, label_max_w as usize);
                     let style = Style::default().fg(fg_color).bg(bg_color);
@@ -502,6 +503,7 @@ mod tests {
             ColoredTreemapRect {
                 rect: LayoutRect::new(0.0, 0.0, 4.0, 4.0),
                 pid: 1,
+                synthetic: false,
                 label: "a".into(),
                 value: 1,
                 color: Color::Rgb(96, 165, 250),
@@ -509,6 +511,7 @@ mod tests {
             ColoredTreemapRect {
                 rect: LayoutRect::new(4.0, 0.0, 4.0, 4.0),
                 pid: 2,
+                synthetic: false,
                 label: "b".into(),
                 value: 1,
                 color: Color::Rgb(251, 146, 60),
@@ -573,6 +576,7 @@ mod tests {
             ColoredTreemapRect {
                 rect: LayoutRect::new(0.0, 0.0, 4.0, 4.0),
                 pid: 1,
+                synthetic: false,
                 label: "a".into(),
                 value: 1,
                 color: Color::Rgb(96, 165, 250),
@@ -580,6 +584,7 @@ mod tests {
             ColoredTreemapRect {
                 rect: LayoutRect::new(4.0, 0.0, 4.0, 4.0),
                 pid: 2,
+                synthetic: false,
                 label: "b".into(),
                 value: 1,
                 color: Color::Rgb(251, 146, 60),
@@ -597,6 +602,7 @@ mod tests {
             ColoredTreemapRect {
                 rect: LayoutRect::new(0.0, 0.0, 12.0, 4.0),
                 pid: 1,
+                synthetic: false,
                 label: "a".into(),
                 value: 1,
                 color: Color::Rgb(96, 165, 250),
@@ -604,6 +610,7 @@ mod tests {
             ColoredTreemapRect {
                 rect: LayoutRect::new(0.0, 4.0, 6.0, 4.0),
                 pid: 2,
+                synthetic: false,
                 label: "b".into(),
                 value: 1,
                 color: Color::Rgb(251, 146, 60),
@@ -611,6 +618,7 @@ mod tests {
             ColoredTreemapRect {
                 rect: LayoutRect::new(6.0, 4.0, 6.0, 4.0),
                 pid: 3,
+                synthetic: false,
                 label: "c".into(),
                 value: 1,
                 color: Color::Rgb(45, 212, 191),
@@ -626,6 +634,7 @@ mod tests {
         let rects = vec![ColoredTreemapRect {
             rect: LayoutRect::new(0.0, 0.0, 10.0, 4.0),
             pid: 1,
+            synthetic: false,
             label: "alpha".into(),
             value: 1_000_000,
             color: Color::Rgb(96, 165, 250),
@@ -636,5 +645,31 @@ mod tests {
         // Row 1 is the label row. x=1 should stay blank; text begins at x=2.
         assert_eq!(buf.cell((1, 1)).unwrap().symbol(), " ");
         assert_eq!(buf.cell((2, 1)).unwrap().symbol(), "a");
+    }
+
+    #[test]
+    fn a_real_pid_zero_tile_keeps_its_size_line() {
+        // macOS lists kernel_task as PID 0; only synthetic tiles hide sizes.
+        let tile = |synthetic| {
+            vec![ColoredTreemapRect {
+                rect: LayoutRect::new(0.0, 0.0, 20.0, 5.0),
+                pid: 0,
+                synthetic,
+                label: "kernel_task".into(),
+                value: 2 * 1024 * 1024 * 1024,
+                color: Color::Rgb(96, 165, 250),
+            }]
+        };
+        let area = Rect::new(0, 0, 20, 5);
+        let text = |buf: &Buffer| -> String {
+            (0..5)
+                .flat_map(|y| (0..20).map(move |x| (x, y)))
+                .map(|(x, y)| buf.cell((x, y)).unwrap().symbol().to_string())
+                .collect()
+        };
+        let real = text(&render_test_buffer(&tile(false), usize::MAX, area, 1, 1));
+        let fake = text(&render_test_buffer(&tile(true), usize::MAX, area, 1, 1));
+        assert!(real.contains("2.0 GB"), "{real}");
+        assert!(!fake.contains("2.0 GB"), "{fake}");
     }
 }
