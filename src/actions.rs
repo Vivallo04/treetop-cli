@@ -22,10 +22,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use sysinfo::{Pid, Signal, System};
+use sysinfo::{Signal, System};
 
 use crate::config::AgentConfig;
-use crate::system::kill::{KillResult, kill_process};
+use crate::system::kill::{KillResult, kill_process, process_start_id};
 use crate::system::process::ProcessTree;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -298,10 +298,7 @@ pub fn plan(
             });
             continue;
         }
-        let start_time = sys
-            .process(Pid::from_u32(pid))
-            .map(|sp| sp.start_time())
-            .unwrap_or(0);
+        let start_time = process_start_id(sys, pid);
         targets.push(Target {
             pid,
             name: p.name.clone(),
