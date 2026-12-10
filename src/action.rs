@@ -28,6 +28,9 @@ pub enum Action {
     ToggleGroupView,
     ToggleActivity,
     CycleMetric,
+    /// Activity overlay: approve / deny the selected agent request.
+    ApproveSelected,
+    DenySelected,
     SelectAt(u16, u16),
     None,
 }

@@ -116,6 +116,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         &app.theme,
         app.is_zoomed(),
         app.next_view_label(),
+        app.pending_approvals,
     );
 
     // In app view a tile is a whole group: show its label and total.

@@ -2,8 +2,9 @@
 //! actions, ports.
 //!
 //! Exit codes: 0 success; 1 refused or failed (policy, token, protected,
-//! signal error, or `--fail-on` threshold reached); 2 usage error (clap);
-//! 124 `wait` timed out.
+//! denied, signal error, or `--fail-on` threshold reached); 2 usage error
+//! (clap); 3 waiting for a human to approve in the TUI; 124 `wait` timed
+//! out.
 
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -49,10 +50,25 @@ fn error_kind(e: &ActionError) -> &'static str {
         ActionError::Token(_) => "token",
         ActionError::RateLimited(_) => "rate_limited",
         ActionError::Protected(_) => "protected",
+        ActionError::AwaitingApproval(_) => "awaiting_approval",
+        ActionError::Denied(_) => "denied",
     }
 }
 
 fn report_error(e: &ActionError, as_json: bool) -> Result<i32> {
+    if let ActionError::AwaitingApproval(id) = e {
+        if as_json {
+            print_json(&json!({
+                "status": "awaiting_approval",
+                "approval_id": id,
+                "message": e.to_string(),
+            }))?;
+        } else {
+            eprintln!("treetop: {e}");
+            eprintln!("  or wait: treetop wait --until approved:{id}");
+        }
+        return Ok(3);
+    }
     if as_json {
         print_json(&json!({"error": {"kind": error_kind(e), "message": e.to_string()}}))?;
     } else {
@@ -238,7 +254,13 @@ pub fn diagnose(
     })
 }
 
-pub fn wait(until: &[String], timeout_ms: u64, interval_ms: u64, as_json: bool) -> Result<i32> {
+pub fn wait(
+    config: &Config,
+    until: &[String],
+    timeout_ms: u64,
+    interval_ms: u64,
+    as_json: bool,
+) -> Result<i32> {
     let conds: Vec<Condition> = match until.iter().map(|u| Condition::parse(u)).collect() {
         Ok(c) => c,
         Err(e) => {
@@ -252,7 +274,28 @@ pub fn wait(until: &[String], timeout_ms: u64, interval_ms: u64, as_json: bool) 
     std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
     loop {
         let snap = collector.refresh();
-        let status: Vec<_> = conds.iter().map(|c| c.evaluate(&snap)).collect();
+        let entries = if conds.iter().any(|c| c.approval_id().is_some()) {
+            AuditLog::from_policy(&config.agent).tail(2000)
+        } else {
+            Vec::new()
+        };
+        let decide = |id: &str| actions::decision(&entries, id);
+        let status: Vec<_> = conds
+            .iter()
+            .map(|c| c.evaluate_with(&snap, decide))
+            .collect();
+        // A denial will never turn into an approval: stop now.
+        if let Some(c) = conds
+            .iter()
+            .find(|c| c.approval_id().is_some_and(|id| decide(id) == Some(false)))
+        {
+            if as_json {
+                print_json(&json!({"met": false, "denied": c.text, "conditions": status}))?;
+            } else {
+                println!("denied: {}", c.text);
+            }
+            return Ok(1);
+        }
         let all = status.iter().all(|s| s.met);
         let elapsed = started.elapsed().as_millis() as u64;
         let timed_out = !all && timeout_ms > 0 && elapsed >= timeout_ms;

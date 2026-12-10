@@ -307,7 +307,13 @@ async fn main() -> Result<()> {
             timeout_ms,
             interval_ms,
             json,
-        }) => Some(agent_cli::wait(until, *timeout_ms, *interval_ms, *json)?),
+        }) => Some(agent_cli::wait(
+            &config,
+            until,
+            *timeout_ms,
+            *interval_ms,
+            *json,
+        )?),
         Some(Command::Ports { port, json }) => Some(agent_cli::ports(*port, *json)?),
         Some(Command::Actions { limit, json }) => {
             Some(agent_cli::list_actions(&config, *limit, *json)?)

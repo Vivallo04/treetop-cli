@@ -25,12 +25,18 @@ fn entry_line<'a>(e: &AuditEntry, theme: &Theme) -> Line<'a> {
     let action = e.action.policy_name();
     let (verb, color) = if e.event == "planned" {
         ("planned ", theme.text_secondary)
+    } else if e.event == "awaiting_approval" {
+        ("awaiting", theme.heat_colors[3])
+    } else if e.event == "approved" {
+        ("approved", theme.status_ok)
+    } else if e.event == "denied" {
+        ("denied  ", theme.status_err)
     } else if e.failed > 0 && e.succeeded == 0 {
         ("FAILED  ", theme.status_err)
     } else {
         ("executed", theme.status_ok)
     };
-    let extra = if e.event == "planned" {
+    let extra = if e.event != "executed" {
         format!("{} target(s), {}", e.targets, mb(e.memory_bytes))
     } else {
         format!(
@@ -96,6 +102,53 @@ fn build_lines<'a>(view: &ActivityView, theme: &Theme, recent: usize) -> Vec<Lin
         Span::styled(policy, Style::default().fg(color)),
     ]));
     lines.push(Line::from(""));
+
+    if !view.approvals.is_empty() {
+        lines.push(heading(
+            &format!("Awaiting your approval ({})", view.approvals.len()),
+            theme,
+        ));
+        for (i, e) in view.approvals.iter().enumerate().take(5) {
+            let selected = i == view.selected;
+            let mut line = entry_line(e, theme);
+            line.spans.insert(
+                0,
+                Span::styled(
+                    if selected { " ▶" } else { "  " },
+                    Style::default()
+                        .fg(theme.heat_colors[3])
+                        .add_modifier(Modifier::BOLD),
+                ),
+            );
+            if selected {
+                line = line.style(Style::default().add_modifier(Modifier::REVERSED));
+            }
+            lines.push(line);
+            if let Some(exp) = e.expires_at_unix {
+                let left = exp.saturating_sub(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs()),
+                );
+                let mut detail = format!("      expires in {}m{:02}s", left / 60, left % 60);
+                if let Some(note) = e.notes.first() {
+                    detail.push_str(" · ");
+                    detail.push_str(note);
+                }
+                lines.push(Line::from(Span::styled(
+                    detail,
+                    Style::default().fg(theme.text_secondary),
+                )));
+            }
+        }
+        lines.push(Line::from(Span::styled(
+            "   y approve · n deny · ↑↓ select",
+            Style::default()
+                .fg(theme.heat_colors[3])
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
 
     lines.push(heading("Health", theme));
     if view.findings.is_empty() {

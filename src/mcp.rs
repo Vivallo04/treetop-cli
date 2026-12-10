@@ -169,6 +169,7 @@ impl Server {
             "diagnose" => self.diagnose(&args),
             "recent_actions" => self.recent_actions(&args),
             "find_port" => self.find_port(&args),
+            "await_approval" => self.await_approval(&args),
             _ => return Err((-32602, format!("unknown tool: {name}"))),
         };
         Ok(match outcome {
@@ -396,7 +397,12 @@ impl Server {
             &name,
         ));
         let mut v = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
-        v["next_step"] = json!(if plan.allowed && plan.token.is_some() {
+        v["next_step"] = json!(if plan.allowed
+            && plan.token.is_some()
+            && self.config.agent.needs_approval()
+        {
+            "The user approves agent actions in the treetop TUI. Call execute_action with the same pid, action (and nice), include_children and this token: it returns awaiting_approval and asks them. Then call await_approval."
+        } else if plan.allowed && plan.token.is_some() {
             "Show this plan to the user. If they agree, call execute_action with the same pid, action (and nice), include_children and this token before it expires."
         } else {
             "Execution is not allowed (see policy_error). Tell the user; they can enable it under [agent] in their treetop config."
@@ -433,9 +439,72 @@ impl Server {
             &secret,
             &audit,
             Actor::Mcp,
-        )
-        .map_err(|e| e.to_string())?;
-        serde_json::to_value(&result).map_err(|e| e.to_string())
+        );
+        match result {
+            Ok(result) => serde_json::to_value(&result).map_err(|e| e.to_string()),
+            // Not an error: the request is queued for a human.
+            Err(e @ actions::ActionError::AwaitingApproval(_)) => {
+                let actions::ActionError::AwaitingApproval(id) = &e else {
+                    unreachable!()
+                };
+                Ok(json!({
+                    "status": "awaiting_approval",
+                    "approval_id": id,
+                    "message": e.to_string(),
+                    "next_step": "Tell the user you are waiting for their approval in the treetop TUI. Then call await_approval with this approval_id, and once it reports approved call execute_action again with the same arguments and token.",
+                }))
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Block (up to timeout_ms, max 60 s) until a human decides on an
+    /// approval request in the TUI.
+    fn await_approval(&mut self, args: &Value) -> Result<Value, String> {
+        let id = args
+            .get("approval_id")
+            .and_then(Value::as_str)
+            .ok_or("approval_id is required")?
+            .to_string();
+        let timeout = args
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(30_000)
+            .min(60_000);
+        let audit = AuditLog::from_policy(&self.config.agent);
+        let started = Instant::now();
+        loop {
+            let entries = audit.tail(2000);
+            let decided = actions::decision(&entries, &id);
+            let known = entries
+                .iter()
+                .any(|e| e.approval_id.as_deref() == Some(id.as_str()));
+            let status = match decided {
+                Some(true) => "approved",
+                Some(false) => "denied",
+                None if !known => return Err(format!("no approval request with id {id}")),
+                None if started.elapsed() >= Duration::from_millis(timeout) => "pending",
+                None => {
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+            };
+            let next = match status {
+                "approved" => "Call execute_action again with the same arguments and token.",
+                "denied" => {
+                    "The user declined. Do not retry this action; ask them what to do instead."
+                }
+                _ => {
+                    "Still undecided. Call await_approval again, or tell the user it is waiting in the treetop TUI (press a)."
+                }
+            };
+            return Ok(json!({
+                "approval_id": id,
+                "status": status,
+                "waited_ms": started.elapsed().as_millis() as u64,
+                "next_step": next,
+            }));
+        }
     }
 
     fn diagnose(&mut self, args: &Value) -> Result<Value, String> {
@@ -656,6 +725,16 @@ fn tool_definitions() -> Value {
             "annotations": read_only,
         },
         {
+            "name": "await_approval",
+            "title": "Wait for a human's approval",
+            "description": "When execute_action returns status awaiting_approval (the user set approval = \"tui\"), wait for the user to approve or deny it in the treetop TUI. Returns approved, denied or pending (timed out). After approved, call execute_action again with the same arguments and token.",
+            "inputSchema": {"type": "object", "properties": {
+                "approval_id": {"type": "string", "description": "approval_id from execute_action"},
+                "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "description": "Default 30000"},
+            }, "required": ["approval_id"], "additionalProperties": false},
+            "annotations": read_only,
+        },
+        {
             "name": "find_port",
             "title": "Find port",
             "description": "Which process listens on a port (\"what is on :3000?\"), or every listening socket when port is omitted. Returns pid, name, app, role, owning agent and container.",
@@ -757,7 +836,7 @@ mod tests {
         let mut s = Server::new();
         let r = call(&mut s, 1, "tools/list", json!({}));
         let tools = r["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         for t in tools {
             let destructive = t["name"] == "execute_action";
             assert_eq!(

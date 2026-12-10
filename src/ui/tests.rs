@@ -120,6 +120,7 @@ fn snapshot_statusbar() {
             &make_theme(),
             true,
             "Apps",
+            0,
         );
     });
 
@@ -139,6 +140,7 @@ fn narrow_statusbar_keeps_essentials_and_never_clips_a_pill() {
                 &make_theme(),
                 false,
                 "Apps",
+                0,
             );
         });
         assert!(output.contains("Quit"), "{width}: {output}");
@@ -169,6 +171,7 @@ fn group_view_statusbar_offers_switch_back() {
             &make_theme(),
             false,
             "Procs",
+            0,
         );
     });
     assert!(output.contains("Procs"), "{output}");
@@ -453,6 +456,8 @@ fn activity_overlay_fits_small_terminals_by_dropping_old_entries() {
         entries,
         pending: vec![],
         findings: vec![],
+        approvals: Vec::new(),
+        selected: 0,
     };
     let big = render_to_string(110, 50, |frame| {
         crate::ui::activity::render(frame, frame.area(), &view, &make_theme())

@@ -269,6 +269,8 @@ pub struct App {
     pub agent_actions_enabled: bool,
     /// Agent activity overlay contents, refreshed while it is open.
     pub activity: Option<ActivityView>,
+    /// Agent requests waiting for approval in the TUI (status bar pill).
+    pub pending_approvals: usize,
 }
 
 /// What the agent activity overlay shows.
@@ -278,6 +280,10 @@ pub struct ActivityView {
     pub entries: Vec<AuditEntry>,
     pub pending: Vec<AuditEntry>,
     pub findings: Vec<crate::diagnose::Finding>,
+    /// Agent requests waiting for your decision (newest first).
+    pub approvals: Vec<AuditEntry>,
+    /// Selected row in `approvals`.
+    pub selected: usize,
 }
 
 impl App {
@@ -342,12 +348,28 @@ impl App {
             audit,
             agent_actions_enabled,
             activity: None,
+            pending_approvals: 0,
         }
     }
 
     /// Rebuild the activity overlay from the audit log and current snapshot.
     pub fn rebuild_activity(&mut self) {
-        let entries = self.audit.as_ref().map(|a| a.tail(50)).unwrap_or_default();
+        let all = self
+            .audit
+            .as_ref()
+            .map(|a| a.tail(2000))
+            .unwrap_or_default();
+        let approvals: Vec<AuditEntry> = crate::actions::pending_approvals(&all)
+            .into_iter()
+            .cloned()
+            .collect();
+        self.pending_approvals = approvals.len();
+        let selected = self
+            .activity
+            .as_ref()
+            .map_or(0, |a| a.selected)
+            .min(approvals.len().saturating_sub(1));
+        let entries: Vec<AuditEntry> = all[all.len().saturating_sub(50)..].to_vec();
         let pending = crate::actions::pending_plans(&entries)
             .into_iter()
             .cloned()
@@ -361,7 +383,34 @@ impl App {
             entries: entries.into_iter().skip(skip).collect(),
             pending,
             findings: report.findings,
+            approvals,
+            selected,
         });
+    }
+
+    /// Record your decision on the selected agent request.
+    fn decide_selected(&mut self, approved: bool) {
+        let Some(view) = &self.activity else { return };
+        let Some(request) = view.approvals.get(view.selected).cloned() else {
+            self.set_status("Nothing awaiting approval");
+            return;
+        };
+        if let Some(audit) = &self.audit {
+            audit.append(&AuditEntry::decided(&request, approved));
+        }
+        let what = format!(
+            "{} {} [{}]",
+            request.action.policy_name(),
+            request.root_name,
+            request.root_pid
+        );
+        let msg = if approved {
+            format!("Sent approval for {what}; the agent can execute it now")
+        } else {
+            format!("Sent denial for {what}")
+        };
+        self.set_status(&msg);
+        self.rebuild_activity();
     }
 
     fn audit_tui_kill(&self, action: ActionKind, pid: u32, result: &KillResult) {
@@ -409,6 +458,15 @@ impl App {
         // Validate zoom stack — remove PIDs that no longer exist
         self.zoom_stack
             .retain(|pid| self.snapshot.process_tree.processes.contains_key(pid));
+
+        // Agent requests waiting for you: keep the pill and overlay current.
+        if self.activity.is_some() {
+            self.rebuild_activity();
+        } else {
+            self.pending_approvals = self.audit.as_ref().map_or(0, |a| {
+                crate::actions::pending_approvals(&a.tail(2000)).len()
+            });
+        }
 
         // Clear expired status messages (older than 3 seconds)
         if let Some((_, created)) = &self.status_message
@@ -805,7 +863,13 @@ impl App {
         if code == self.keybinds.refresh {
             return Action::Refresh;
         }
-        Action::None
+        match code {
+            KeyCode::Up => Action::Navigate(Direction::Up),
+            KeyCode::Down => Action::Navigate(Direction::Down),
+            KeyCode::Char('y') => Action::ApproveSelected,
+            KeyCode::Char('n') => Action::DenySelected,
+            _ => Action::None,
+        }
     }
 
     fn map_key_filter(&self, key: KeyEvent) -> Action {
@@ -829,6 +893,16 @@ impl App {
     pub fn dispatch(&mut self, action: Action) {
         match action {
             Action::Quit => self.running = false,
+            Action::Navigate(direction) if self.input_mode == InputMode::Activity => {
+                if let Some(view) = &mut self.activity {
+                    let last = view.approvals.len().saturating_sub(1);
+                    view.selected = match direction {
+                        Direction::Up => view.selected.saturating_sub(1),
+                        Direction::Down => (view.selected + 1).min(last),
+                        _ => view.selected,
+                    };
+                }
+            }
             Action::Navigate(dir) => self.navigate(dir),
             Action::EnterFilterMode => {
                 self.input_mode = InputMode::Filter;
@@ -926,6 +1000,8 @@ impl App {
             Action::Refresh => {
                 self.refresh_data();
             }
+            Action::ApproveSelected => self.decide_selected(true),
+            Action::DenySelected => self.decide_selected(false),
             Action::ToggleActivity => {
                 if self.input_mode == InputMode::Activity {
                     self.input_mode = InputMode::Normal;
@@ -1220,6 +1296,7 @@ mod tests {
             audit: None,
             agent_actions_enabled: false,
             activity: None,
+            pending_approvals: 0,
         };
         app.compute_layout(100, 50);
         app
@@ -1311,6 +1388,42 @@ mod tests {
             1,
             "{labels:?}"
         );
+    }
+
+    #[test]
+    fn activity_overlay_approves_and_denies_agent_requests() {
+        use crate::actions::{AuditEntry, AuditLog};
+        let dir = std::env::temp_dir().join(format!("tt-app-approve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let audit = AuditLog {
+            path: dir.join("audit.jsonl"),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for (pid, id) in [(41u32, "aaaa"), (42, "bbbb")] {
+            let mut e = AuditEntry::tui_kill(ActionKind::Terminate, pid, "worker", 1 << 20, true);
+            e.actor = crate::actions::Actor::Mcp;
+            e.event = "awaiting_approval".into();
+            e.approval_id = Some(id.into());
+            e.expires_at_unix = Some(now + 600);
+            audit.append(&e);
+        }
+        let mut app =
+            make_test_app_with_processes(vec![make_test_process(1, "a", 1, 0.0)], SortMode::Memory);
+        app.audit = Some(audit);
+        app.dispatch(Action::ToggleActivity);
+        assert_eq!(app.pending_approvals, 2);
+        // Newest first; move to the older request and deny it.
+        app.dispatch(Action::Navigate(Direction::Down));
+        app.dispatch(Action::DenySelected);
+        app.dispatch(Action::ApproveSelected);
+        let entries = app.audit.as_ref().unwrap().tail(10);
+        assert_eq!(crate::actions::decision(&entries, "aaaa"), Some(false));
+        assert_eq!(crate::actions::decision(&entries, "bbbb"), Some(true));
+        assert_eq!(app.pending_approvals, 0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
