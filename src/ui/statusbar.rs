@@ -80,6 +80,7 @@ pub fn render(
             pills.extend([
                 ("k", "Kill", 5),
                 ("g", if group_view { "Procs" } else { "Apps" }, 3),
+                ("a", "Agents", 5),
                 ("d", "Detail", 6),
                 ("c", "Color", 8),
                 ("t", "Theme", 9),
@@ -114,6 +115,13 @@ pub fn render(
             let mut spans = Vec::new();
             spans.extend(pill_spans("?", "Close Help", theme));
             spans.extend(pill_spans("Esc", "Close Help", theme));
+            Line::from(spans)
+        }
+        InputMode::Activity => {
+            let mut spans = Vec::new();
+            spans.extend(pill_spans("a", "Close", theme));
+            spans.extend(pill_spans("Esc", "Close", theme));
+            spans.extend(pill_spans("r", "Refresh", theme));
             Line::from(spans)
         }
     };

@@ -26,6 +26,7 @@ pub enum Action {
     ZoomIn,
     ZoomOut,
     ToggleGroupView,
+    ToggleActivity,
     SelectAt(u16, u16),
     None,
 }

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added (v0.4: agents can act, safely)
+- `treetop kill PID [--tree] [--signal term|kill]`: a dry run by default that lists the targets, protected processes it skips and memory freed, and prints a confirmation token; `--confirm TOKEN` executes. `--json` on every agent subcommand.
+- `[agent]` config section. Agent actions are off until `allow_actions = true`; only `term` is allowed by default; rate limit, token lifetime, extra protected names and audit log path are configurable.
+- Protected processes: system roots, init/systemd/launchd/sshd and Windows system processes, treetop and its ancestors (the calling agent and its session), and configured names.
+- Audit log (`audit.jsonl` in the user state directory) of every plan and execution, including kills from the TUI; `treetop actions` shows it.
+- `treetop diagnose [--duration-ms] [--fail-on LEVEL] [--json]`: memory/swap pressure, runaway CPU, memory growth, zombies, duplicate dev servers, heavy agent trees, each with a suggested next step.
+- `treetop wait --until COND`: wait for memory/swap/CPU thresholds, a process to exit or appear, or one process's memory/CPU; exit 124 on timeout.
+- MCP tools `plan_action`, `execute_action` (annotated destructive), `diagnose` and `recent_actions`.
+- TUI: `a` opens the agent activity & health overlay.
+
+### Changed (v0.4)
+- SIGTERM failures are reported instead of silently escalating to SIGKILL.
+- `--config` can be given before or after a subcommand.
+
 ### Added
 
 - **`--json` snapshot mode** - prints one versioned JSON snapshot (`schema_version: 1`) and exits, for scripts and AI agents; supports `--top`, `--sort memory|cpu|name`, `--filter`, `--no-cmd` and `--sample-ms`

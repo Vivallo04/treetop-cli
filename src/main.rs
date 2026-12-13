@@ -1,6 +1,9 @@
 mod action;
+mod actions;
+mod agent_cli;
 mod app;
 mod config;
+mod diagnose;
 mod event;
 mod export;
 mod format;
@@ -10,6 +13,7 @@ mod perf;
 mod system;
 mod treemap;
 mod ui;
+mod wait;
 
 use std::io::stdout;
 use std::path::PathBuf;
@@ -37,7 +41,7 @@ struct Cli {
     command: Option<Command>,
 
     /// Path to config file
-    #[arg(long)]
+    #[arg(long, global = true)]
     config: Option<PathBuf>,
 
     /// Refresh rate in milliseconds
@@ -127,8 +131,74 @@ struct Cli {
 enum Command {
     /// Print the JSON Schema of the --json document and exit.
     Schema,
-    /// Run a Model Context Protocol server over stdio (read-only tools).
+    /// Run a Model Context Protocol server over stdio.
     Mcp,
+    /// Plan (dry run, the default) or execute a terminate/kill.
+    ///
+    /// Without --confirm this only prints what would happen and a
+    /// confirmation token. Execution needs `allow_actions = true` under
+    /// [agent] in the config. Protected processes are never touched.
+    Kill {
+        /// Process to act on.
+        pid: u32,
+        /// term (ask to exit) or kill (force).
+        #[arg(long, default_value = "term", value_parser = ["term", "kill"])]
+        signal: String,
+        /// Include all descendants (children are signalled first).
+        #[arg(long)]
+        tree: bool,
+        /// Execute, using the token printed by the dry run.
+        #[arg(long, value_name = "TOKEN")]
+        confirm: Option<String>,
+        /// Execute without a token (only when require_confirmation = false).
+        #[arg(long, conflicts_with = "confirm")]
+        yes: bool,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sample the system and report findings (memory pressure, runaway CPU,
+    /// leaks, zombies, heavy agents) with suggested next steps.
+    Diagnose {
+        /// Total sampling time in milliseconds.
+        #[arg(long, value_name = "MS", default_value_t = 3000)]
+        duration_ms: u64,
+        /// Number of samples (at least 2).
+        #[arg(long, default_value_t = 3)]
+        samples: usize,
+        /// Exit 1 when the worst finding is at least this severe.
+        #[arg(long, value_name = "LEVEL", value_parser = ["info", "warning", "critical"])]
+        fail_on: Option<String>,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Block until every condition holds (exit 0) or the timeout passes
+    /// (exit 124). Conditions: mem<70%, swap<50%, cpu<20%, gone:PID,
+    /// running:NAME, pid-mem:PID<500MB, pid-cpu:PID<5%.
+    Wait {
+        /// Condition to wait for; repeat to require several.
+        #[arg(long, value_name = "COND", required = true)]
+        until: Vec<String>,
+        /// Give up after this many milliseconds (0 = never).
+        #[arg(long, value_name = "MS", default_value_t = 60000)]
+        timeout_ms: u64,
+        /// Milliseconds between checks.
+        #[arg(long, value_name = "MS", default_value_t = 1000)]
+        interval_ms: u64,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the audit log of planned and executed actions.
+    Actions {
+        /// Number of most recent entries.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -142,11 +212,56 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&export::json_schema())?);
             return Ok(());
         }
-        Some(Command::Mcp) => return mcp::run_stdio(),
-        None => {}
+        Some(Command::Mcp) => return mcp::run_stdio(load_config_for_cli(&cli)),
+        _ => {}
     }
 
     let config = load_config_for_cli(&cli);
+
+    let code = match &cli.command {
+        Some(Command::Kill {
+            pid,
+            signal,
+            tree,
+            confirm,
+            yes,
+            json,
+        }) => Some(agent_cli::kill(
+            &config,
+            agent_cli::KillArgs {
+                pid: *pid,
+                signal: signal.clone(),
+                tree: *tree,
+                confirm: confirm.clone(),
+                yes: *yes,
+                json: *json,
+            },
+        )?),
+        Some(Command::Diagnose {
+            duration_ms,
+            samples,
+            fail_on,
+            json,
+        }) => Some(agent_cli::diagnose(
+            *duration_ms,
+            *samples,
+            fail_on.as_deref(),
+            *json,
+        )?),
+        Some(Command::Wait {
+            until,
+            timeout_ms,
+            interval_ms,
+            json,
+        }) => Some(agent_cli::wait(until, *timeout_ms, *interval_ms, *json)?),
+        Some(Command::Actions { limit, json }) => {
+            Some(agent_cli::list_actions(&config, *limit, *json)?)
+        }
+        _ => None,
+    };
+    if let Some(code) = code {
+        std::process::exit(code);
+    }
 
     if cli.perf_capture {
         return run_perf_capture(config, &cli);

@@ -147,8 +147,8 @@ fn narrow_statusbar_keeps_essentials_and_never_clips_a_pill() {
         let last = trimmed.split_whitespace().last().unwrap_or("");
         assert!(
             [
-                "Quit", "Help", "Filter", "Apps", "Zoom", "Kill", "Detail", "Sort", "Color",
-                "Theme", "Nav"
+                "Quit", "Help", "Filter", "Apps", "Agents", "Zoom", "Kill", "Detail", "Sort",
+                "Color", "Theme", "Nav"
             ]
             .contains(&last),
             "{width}: clipped pill in {trimmed:?}"
@@ -437,4 +437,40 @@ fn snapshot_treemap_flush_tiles() {
     });
 
     assert_snapshot!("ui_treemap_flush_tiles", output);
+}
+
+#[test]
+fn activity_overlay_fits_small_terminals_by_dropping_old_entries() {
+    use crate::actions::{ActionKind, AuditEntry};
+    use crate::app::ActivityView;
+    let entries: Vec<AuditEntry> = (0..20)
+        .map(|i| AuditEntry::tui_kill(ActionKind::Terminate, 100 + i, "worker", 1 << 20, true))
+        .collect();
+    let view = ActivityView {
+        agent_actions_enabled: false,
+        audit_path: Some("/tmp/audit.jsonl".into()),
+        entries,
+        pending: vec![],
+        findings: vec![],
+    };
+    let big = render_to_string(110, 50, |frame| {
+        crate::ui::activity::render(frame, frame.area(), &view, &make_theme())
+    });
+    assert!(
+        big.contains("worker [119]") && big.contains("worker [100]"),
+        "{big}"
+    );
+    assert!(!big.contains("older"));
+
+    let small = render_to_string(80, 24, |frame| {
+        crate::ui::activity::render(frame, frame.area(), &view, &make_theme())
+    });
+    assert!(small.contains("dry runs only"), "{small}");
+    assert!(small.contains("worker [119]"), "newest kept: {small}");
+    assert!(!small.contains("worker [100]"), "oldest dropped: {small}");
+    assert!(small.contains("older (treetop actions)"), "{small}");
+    assert!(
+        small.contains("log: /tmp/audit.jsonl"),
+        "footer kept: {small}"
+    );
 }

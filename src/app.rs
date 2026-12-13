@@ -4,6 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 
 use crate::action::{Action, Direction};
+use crate::actions::{ActionKind, AuditEntry, AuditLog};
 use crate::config::{Config, parse_key};
 use crate::format::format_bytes;
 use crate::system::collector::Collector;
@@ -21,6 +22,7 @@ pub enum InputMode {
     Normal,
     Filter,
     Help,
+    Activity,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +40,7 @@ pub struct ResolvedKeybinds {
     pub cycle_sort: KeyCode,
     pub refresh: KeyCode,
     pub toggle_group: KeyCode,
+    pub toggle_activity: KeyCode,
 }
 
 impl ResolvedKeybinds {
@@ -56,6 +59,7 @@ impl ResolvedKeybinds {
             cycle_sort: parse_key(&kb.cycle_sort).unwrap_or(KeyCode::Char('s')),
             refresh: parse_key(&kb.refresh).unwrap_or(KeyCode::Char('r')),
             toggle_group: parse_key(&kb.toggle_group).unwrap_or(KeyCode::Char('g')),
+            toggle_activity: parse_key(&kb.toggle_activity).unwrap_or(KeyCode::Char('a')),
         }
     }
 
@@ -78,6 +82,7 @@ impl ResolvedKeybinds {
                 key_label(self.toggle_group),
                 "Toggle app view (apps + agents)",
             ),
+            (key_label(self.toggle_activity), "Agent activity & health"),
         ];
         entries.push(("↑↓←→".to_string(), "Navigate"));
         entries.push(("Ctrl+C".to_string(), "Quit (always)"));
@@ -166,6 +171,20 @@ pub struct App {
     pub keybinds: ResolvedKeybinds,
     /// App view: helpers merged into their app, agents with their children.
     pub group_view: bool,
+    /// Where kills are recorded; None disables auditing (tests).
+    pub audit: Option<AuditLog>,
+    pub agent_actions_enabled: bool,
+    /// Agent activity overlay contents, refreshed while it is open.
+    pub activity: Option<ActivityView>,
+}
+
+/// What the agent activity overlay shows.
+pub struct ActivityView {
+    pub agent_actions_enabled: bool,
+    pub audit_path: Option<String>,
+    pub entries: Vec<AuditEntry>,
+    pub pending: Vec<AuditEntry>,
+    pub findings: Vec<crate::diagnose::Finding>,
 }
 
 impl App {
@@ -190,6 +209,8 @@ impl App {
         let group_threshold = config.treemap.group_threshold;
         let sort_mode = SortMode::from_str_config(&config.general.default_sort);
         let keybinds = ResolvedKeybinds::from_config(&config.keybinds);
+        let audit = Some(AuditLog::from_policy(&config.agent));
+        let agent_actions_enabled = config.agent.allow_actions;
 
         App {
             running: true,
@@ -223,12 +244,50 @@ impl App {
             sort_mode,
             keybinds,
             group_view: false,
+            audit,
+            agent_actions_enabled,
+            activity: None,
         }
+    }
+
+    /// Rebuild the activity overlay from the audit log and current snapshot.
+    pub fn rebuild_activity(&mut self) {
+        let entries = self.audit.as_ref().map(|a| a.tail(50)).unwrap_or_default();
+        let pending = crate::actions::pending_plans(&entries)
+            .into_iter()
+            .cloned()
+            .collect();
+        let skip = entries.len().saturating_sub(10);
+        let report =
+            crate::diagnose::analyse(std::slice::from_ref(&self.snapshot), 0, std::process::id());
+        self.activity = Some(ActivityView {
+            agent_actions_enabled: self.agent_actions_enabled,
+            audit_path: self.audit.as_ref().map(|a| a.path.display().to_string()),
+            entries: entries.into_iter().skip(skip).collect(),
+            pending,
+            findings: report.findings,
+        });
+    }
+
+    fn audit_tui_kill(&self, action: ActionKind, pid: u32, result: &KillResult) {
+        let Some(audit) = &self.audit else { return };
+        let (name, mem) = self
+            .snapshot
+            .process_tree
+            .processes
+            .get(&pid)
+            .map(|p| (p.name.clone(), p.memory_bytes))
+            .unwrap_or_default();
+        let ok = matches!(result, KillResult::Success(..));
+        audit.append(&AuditEntry::tui_kill(action, pid, &name, mem, ok));
     }
 
     pub fn refresh_data(&mut self) {
         self.snapshot = self.collector.refresh();
         self.needs_relayout = true;
+        if self.activity.is_some() {
+            self.rebuild_activity();
+        }
 
         // Record system-level CPU history
         let cpu_val = (self.snapshot.cpu_usage_percent * 100.0) as u64;
@@ -479,6 +538,7 @@ impl App {
             InputMode::Normal => self.map_key_normal(key),
             InputMode::Filter => self.map_key_filter(key),
             InputMode::Help => self.map_key_help(key),
+            InputMode::Activity => self.map_key_activity(key),
         }
     }
 
@@ -547,6 +607,9 @@ impl App {
         if code == kb.toggle_group {
             return Action::ToggleGroupView;
         }
+        if code == kb.toggle_activity {
+            return Action::ToggleActivity;
+        }
 
         Action::None
     }
@@ -556,6 +619,17 @@ impl App {
         // In help mode, only the help key and Esc dismiss, everything else is ignored
         if code == self.keybinds.help || code == KeyCode::Esc {
             return Action::ToggleHelp;
+        }
+        Action::None
+    }
+
+    fn map_key_activity(&self, key: KeyEvent) -> Action {
+        let code = key.code;
+        if code == self.keybinds.toggle_activity || code == KeyCode::Esc {
+            return Action::ToggleActivity;
+        }
+        if code == self.keybinds.refresh {
+            return Action::Refresh;
         }
         Action::None
     }
@@ -633,12 +707,14 @@ impl App {
             Action::Kill(pid) => {
                 if pid != 0 {
                     let result = kill_process(self.collector.system(), pid, sysinfo::Signal::Term);
+                    self.audit_tui_kill(ActionKind::Terminate, pid, &result);
                     self.set_kill_status(result);
                 }
             }
             Action::ForceKill(pid) => {
                 if pid != 0 {
                     let result = kill_process(self.collector.system(), pid, sysinfo::Signal::Kill);
+                    self.audit_tui_kill(ActionKind::Kill, pid, &result);
                     self.set_kill_status(result);
                 }
             }
@@ -655,6 +731,15 @@ impl App {
             }
             Action::Refresh => {
                 self.refresh_data();
+            }
+            Action::ToggleActivity => {
+                if self.input_mode == InputMode::Activity {
+                    self.input_mode = InputMode::Normal;
+                    self.activity = None;
+                } else {
+                    self.input_mode = InputMode::Activity;
+                    self.rebuild_activity();
+                }
             }
             Action::None => {}
         }
@@ -935,6 +1020,9 @@ mod tests {
             sort_mode,
             keybinds: ResolvedKeybinds::from_config(&crate::config::KeybindsConfig::default()),
             group_view: false,
+            audit: None,
+            agent_actions_enabled: false,
+            activity: None,
         };
         app.compute_layout(100, 50);
         app
