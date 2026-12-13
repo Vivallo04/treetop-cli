@@ -1,7 +1,7 @@
 use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 
 use super::platform;
-use super::process::{ProcessInfo, ProcessState, build_process_tree_from_flat};
+use super::process::{ProcessInfo, ProcessState, build_process_tree_from_flat, plain_id};
 use super::snapshot::SystemSnapshot;
 
 fn map_process_status(status: ProcessStatus) -> ProcessState {
@@ -82,8 +82,8 @@ impl Collector {
                 .collect::<Vec<_>>()
                 .join(" ");
 
-            let user_id = process.user_id().map(|uid| format!("{uid:?}"));
-            let group_id = process.group_id().map(|gid| format!("{gid:?}"));
+            let user_id = process.user_id().map(|uid| plain_id(&format!("{uid:?}")));
+            let group_id = process.group_id().map(|gid| plain_id(&format!("{gid:?}")));
             let status = map_process_status(process.status());
 
             let info = ProcessInfo {

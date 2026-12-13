@@ -100,6 +100,7 @@ fn snapshot_header() {
             BorderStyle::Rounded,
             &[(1, "alpha".to_string())],
             &cpu_history,
+            false,
         );
     });
 
@@ -117,10 +118,59 @@ fn snapshot_statusbar() {
             None,
             &make_theme(),
             true,
+            false,
         );
     });
 
     assert_snapshot!("ui_statusbar", output);
+}
+
+#[test]
+fn narrow_statusbar_keeps_essentials_and_never_clips_a_pill() {
+    for width in [40u16, 60, 80] {
+        let output = render_to_string(width, 1, |frame| {
+            statusbar::render(
+                frame,
+                Rect::new(0, 0, width, 1),
+                InputMode::Normal,
+                "",
+                None,
+                &make_theme(),
+                false,
+                false,
+            );
+        });
+        assert!(output.contains("Quit"), "{width}: {output}");
+        assert!(output.contains("Help"), "{width}: {output}");
+        // The last visible pill is complete: the line ends with a whole word.
+        let trimmed = output.trim_end();
+        let last = trimmed.split_whitespace().last().unwrap_or("");
+        assert!(
+            [
+                "Quit", "Help", "Filter", "Apps", "Zoom", "Kill", "Detail", "Sort", "Color",
+                "Theme", "Nav"
+            ]
+            .contains(&last),
+            "{width}: clipped pill in {trimmed:?}"
+        );
+    }
+}
+
+#[test]
+fn group_view_statusbar_offers_switch_back() {
+    let output = render_to_string(120, 1, |frame| {
+        statusbar::render(
+            frame,
+            Rect::new(0, 0, 120, 1),
+            InputMode::Normal,
+            "",
+            None,
+            &make_theme(),
+            false,
+            true,
+        );
+    });
+    assert!(output.contains("Procs"), "{output}");
 }
 
 #[test]

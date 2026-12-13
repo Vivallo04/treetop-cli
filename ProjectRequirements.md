@@ -836,30 +836,64 @@ Run on all 3 platforms in CI. Use `sysinfo` mock for deterministic tests, real `
 - [x] Theme support (dark, vivid, light, colorblind, mono)
 - [ ] ~~Nested recursive treemaps~~ — dropped in v0.2.0 (poor legibility at terminal sizes)
 
-### v0.2.1 — Patch (next release)
-- [x] Stop enumerating per-process threads as processes to fix Linux RSS double-counting (#3, merged)
+### v0.2.1 — Patch (ready, awaiting publish)
+- [x] Stop enumerating per-process threads as processes to fix Linux RSS double-counting (#3)
 - [x] Generic fallback so non-target Unix-likes still compile (#4); supported platforms remain Linux, macOS, Windows
-- [x] Bump version, tag `v0.2.1`, publish to crates.io + GitHub release
+- [x] Treemap 1-cell gaps at fractional sizes; clipped RAM/SWAP gauge labels
+- [ ] Tag `v0.2.1`, publish to crates.io (needs a refreshed `CARGO_REGISTRY_TOKEN`) and GitHub release
 
-### v0.3 — Machine-readable & agent-friendly
-Coding agents and scripts cannot drive a full-screen TUI, but they can consume
-structured output. This phase makes treetop's data usable outside the UI.
-- [ ] `--json` / `--once` snapshot mode (process tree, memory, CPU, grouping) — promoted from Phase 4 "JSON export"
-- [ ] Stable, documented JSON schema (versioned) for scripting and agents
-- [ ] `treetop mcp` — MCP server exposing list/tree/top-N tools; kill only with explicit confirmation
-- [ ] Roll up agent/tool process trees (e.g. an agent plus its spawned MCP servers and language servers) into one block
+### Release strategy (from v0.3)
 
-### v0.4 — Modern workloads
-- [ ] GPU / VRAM monitoring: NVIDIA via NVML, Apple Silicon unified memory — priority raised for local LLM runtimes (Ollama, llama.cpp, vLLM)
-- [ ] Container-aware grouping (Docker, Podman, dev containers, cgroup v2 slices)
+Fewer, larger releases. Each minor version ships one coherent capability
+that a person **and** an AI agent can use end to end. Patch releases are for
+bug fixes only.
 
-### v1.0 — Distribution
-- [ ] Homebrew formula, AUR package, Scoop manifest
-- [ ] `cargo-binstall` metadata (cheap; uses existing release artifacts)
+Product principle: **every view in the TUI has a machine-readable twin, and
+every action an agent can take is safe by default.** Similar tools (htop, btop,
+bottom, zenith) are built for humans looking at a screen; glances has an API but
+no safety model. treetop aims to be the process monitor an agent can be trusted
+to *read*, *reason about* and *act* through.
+
+### v0.3 — "Agents can see" (read-only, machine-readable)
+Goal: an agent can answer "what is using my machine?" accurately, without
+scraping a TUI.
+- [x] `--json` snapshot mode with versioned schema (`schema_version: 1`)
+- [x] `--top`, `--sort`, `--filter`, `--no-cmd` (secret-safe), `--sample-ms`
+- [x] `--watch` NDJSON stream (`--interval`, `--count`) so agents can observe over time
+- [x] `treetop schema` prints the JSON Schema (generated from the export types)
+- [x] App rollup (`--group-by app|user`): merge helper processes into one entry (e.g. all browser renderers → "Firefox"); same grouping available in the TUI
+- [x] Agent-aware rollup: recognise coding-agent trees (agent + spawned MCP servers, language servers, dev servers) and label them
+- [x] `treetop mcp` (stdio MCP server), read-only tools: `system_overview`, `top_processes`, `list_groups`, `find_processes`, `process_detail`, `process_tree`
+- [x] TUI polish found in v0.2.1 testing: header and key bar at < 80 columns
+- [x] Docs: "Using treetop with agents" (docs/AGENTS.md) (Claude Code, Codex, Cursor config snippets)
+
+### v0.4 — "Agents can act, safely"
+Goal: an agent can fix a problem it found, within limits the user set.
+- [ ] Safe actions over CLI and MCP: `kill`, `terminate`, `renice`/priority
+  - [ ] Dry-run first: every action returns what *would* happen (target tree, memory freed) and a short-lived confirmation token; executing needs the token
+  - [ ] Protected processes never touched (PID 1, init/launchd, session leader, sshd, the agent's own process tree, treetop itself) plus user-configured list
+  - [ ] `[agent]` policy in config: `allow_actions`, `allowed_signals`, `max_actions_per_minute`, `require_confirmation`
+  - [ ] Audit log (JSON lines) of every agent-initiated action, viewable in the TUI
+- [ ] `treetop diagnose`: structured findings with severity and evidence — memory pressure, swap thrash, runaway CPU, zombies, likely leaks (sustained growth from history), duplicate dev servers
+- [ ] Conditions and waits: `treetop wait --until 'mem<70%'`, `--exit-when 'pid 1234 gone'`; non-zero exit codes for scripting
+- [ ] TUI shows agent activity: pending confirmations, last actions, findings panel
+
+### v0.5 — "Modern workloads"
+Goal: see what actually dominates developer machines today.
+- [ ] GPU / VRAM per process: NVIDIA (NVML), Apple Silicon unified memory; local LLM runtimes (Ollama, llama.cpp, vLLM) recognised
+- [ ] Containers: Docker / Podman / dev containers / cgroup v2 grouping, in TUI, JSON and MCP
+- [ ] Listening ports per process ("what is on :3000?") in detail panel, JSON and MCP `find_port`
+- [ ] Treemap size metric switch: memory, CPU, VRAM, I/O
+
+### v1.0 — "Stable & everywhere"
+- [ ] Schema v1 and MCP tool names frozen; compatibility promise documented
+- [ ] Homebrew, AUR, Scoop / winget; `cargo-binstall` metadata
+- [ ] Listed in MCP registries; ready-made agent skill/instructions file
+- [ ] Docs site with screenshots and agent recipes
 
 ### Deprioritized / reframed
-- ~~Plugin system for custom data sources~~ — high cost; JSON output + MCP mode covers most extensibility needs
-- ~~Remote monitoring via SSH piping~~ — `ssh host treetop` already works; scripted remote use is covered by `ssh host treetop --json`
+- ~~Plugin system for custom data sources~~ — high cost; JSON + MCP cover most extensibility needs
+- ~~Remote monitoring via SSH piping~~ — `ssh host treetop --json` / `ssh host treetop mcp` cover it
 
 ---
 

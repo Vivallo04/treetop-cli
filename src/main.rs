@@ -2,7 +2,9 @@ mod action;
 mod app;
 mod config;
 mod event;
+mod export;
 mod format;
+mod mcp;
 #[cfg(feature = "perf-tracing")]
 mod perf;
 mod system;
@@ -25,9 +27,15 @@ use event::{Event, EventHandler};
 #[derive(Parser)]
 #[command(
     name = "treetop",
-    about = "TUI system monitor with treemap visualization"
+    version,
+    about = "TUI system monitor with treemap visualization",
+    after_help = "Run without arguments for the interactive treemap. Use --json, `treetop mcp` \
+or `treetop schema` for scripts and AI agents."
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Path to config file
     #[arg(long)]
     config: Option<PathBuf>,
@@ -43,6 +51,56 @@ struct Cli {
     /// Color support: auto, 256, truecolor, mono
     #[arg(long)]
     color: Option<String>,
+
+    /// Print one snapshot as JSON to stdout and exit (for scripts and agents).
+    #[arg(long, default_value_t = false)]
+    json: bool,
+
+    /// With --json: keep only the first N processes after sorting.
+    #[arg(long, value_name = "N", requires = "json")]
+    top: Option<usize>,
+
+    /// With --json: only processes whose name or command contains TEXT
+    /// (case-insensitive).
+    #[arg(long, value_name = "TEXT", requires = "json")]
+    filter: Option<String>,
+
+    /// With --json: sort by memory (default), cpu or name.
+    #[arg(
+        long,
+        value_name = "KEY",
+        requires = "json",
+        default_value = "memory",
+        value_parser = ["memory", "mem", "cpu", "name"]
+    )]
+    sort: String,
+
+    /// With --json: also emit rolled-up groups: `app` (apps with their
+    /// helpers; coding agents with everything they spawned) or `user`.
+    #[arg(long, value_name = "BY", requires = "json", value_parser = ["app", "user"])]
+    group_by: Option<String>,
+
+    /// With --json: omit command lines, which can contain secrets.
+    #[arg(long, default_value_t = false, requires = "json")]
+    no_cmd: bool,
+
+    /// With --json: CPU sampling window in milliseconds. CPU usage needs two
+    /// samples, so this is how long the snapshot takes.
+    #[arg(long, value_name = "MS", requires = "json", default_value_t = 500)]
+    sample_ms: u64,
+
+    /// With --json: keep sampling and print one compact JSON snapshot per
+    /// line (NDJSON) until interrupted or --count is reached.
+    #[arg(long, default_value_t = false, requires = "json")]
+    watch: bool,
+
+    /// With --watch: milliseconds between snapshots.
+    #[arg(long, value_name = "MS", requires = "watch", default_value_t = 2000)]
+    interval_ms: u64,
+
+    /// With --watch: stop after N snapshots.
+    #[arg(long, value_name = "N", requires = "watch")]
+    count: Option<u64>,
 
     /// Run headless performance capture without interactive terminal.
     #[arg(long, default_value_t = false)]
@@ -65,15 +123,37 @@ struct Cli {
     perf_output: PathBuf,
 }
 
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Print the JSON Schema of the --json document and exit.
+    Schema,
+    /// Run a Model Context Protocol server over stdio (read-only tools).
+    Mcp,
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     color_eyre::install()?;
 
     let cli = Cli::parse();
+
+    match cli.command {
+        Some(Command::Schema) => {
+            println!("{}", serde_json::to_string_pretty(&export::json_schema())?);
+            return Ok(());
+        }
+        Some(Command::Mcp) => return mcp::run_stdio(),
+        None => {}
+    }
+
     let config = load_config_for_cli(&cli);
 
     if cli.perf_capture {
         return run_perf_capture(config, &cli);
+    }
+
+    if cli.json {
+        return run_json_snapshot(&cli);
     }
 
     let mut terminal = ratatui::init();
@@ -160,6 +240,54 @@ fn load_config_for_cli(cli: &Cli) -> config::Config {
     }
 
     config
+}
+
+fn run_json_snapshot(cli: &Cli) -> Result<()> {
+    use std::io::Write;
+
+    let sort = export::ExportSort::parse(&cli.sort)
+        .ok_or_else(|| eyre!("--sort must be one of: memory, cpu, name"))?;
+    let opts = export::ExportOptions {
+        top: cli.top,
+        filter: cli.filter.clone(),
+        sort,
+        omit_command: cli.no_cmd,
+        group_by: cli
+            .group_by
+            .as_deref()
+            .and_then(system::grouping::GroupBy::parse),
+    };
+
+    // CPU percentages are deltas between two refreshes; sysinfo needs a
+    // minimum gap between them to report anything meaningful.
+    let mut collector = system::collector::Collector::new();
+    let first_wait = Duration::from_millis(cli.sample_ms).max(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+    std::thread::sleep(first_wait);
+
+    let mut out = std::io::stdout().lock();
+
+    if !cli.watch {
+        let doc = export::JsonSnapshot::from_snapshot(&collector.refresh(), &opts);
+        serde_json::to_writer_pretty(&mut out, &doc)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+
+    let interval = Duration::from_millis(cli.interval_ms).max(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+    let mut emitted: u64 = 0;
+    loop {
+        let doc = export::JsonSnapshot::from_snapshot(&collector.refresh(), &opts);
+        let line = serde_json::to_string(&doc)?;
+        // A closed pipe (e.g. `| head -n 3`) is a normal way to stop.
+        if writeln!(out, "{line}").and_then(|_| out.flush()).is_err() {
+            return Ok(());
+        }
+        emitted += 1;
+        if cli.count.is_some_and(|n| emitted >= n) {
+            return Ok(());
+        }
+        std::thread::sleep(interval);
+    }
 }
 
 fn run_perf_capture(config: config::Config, cli: &Cli) -> Result<()> {

@@ -1,5 +1,6 @@
 ---
 source: src/ui/tests.rs
+assertion_line: 125
 expression: output
 ---
-  q  Quit  /  Filter  Enter  Zoom  Esc  Back  k  Kill  d  Detail  c  Color  t  T
+  q  Quit  /  Filter  Enter  Zoom  Esc  Back  k  Kill  g  Apps  ?  Help

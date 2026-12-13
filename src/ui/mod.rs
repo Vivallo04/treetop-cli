@@ -102,6 +102,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.border_style,
         &breadcrumbs,
         &app.cpu_history,
+        app.group_view,
     );
     statusbar::render(
         frame,
@@ -111,15 +112,27 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.status_message.as_ref(),
         &app.theme,
         app.is_zoomed(),
+        app.group_view,
     );
 
-    let selected = app
-        .selected_process()
-        .map(|p| selection_bar::SelectionInfo {
-            pid: p.pid,
-            name: p.name.clone(),
-            memory_bytes: p.memory_bytes,
-        });
+    // In app view a tile is a whole group: show its label and total.
+    let selected = if app.group_view {
+        app.layout_rects
+            .get(app.selected_index)
+            .filter(|r| r.pid != 0)
+            .map(|r| selection_bar::SelectionInfo {
+                pid: r.pid,
+                name: r.label.clone(),
+                memory_bytes: r.value,
+            })
+    } else {
+        app.selected_process()
+            .map(|p| selection_bar::SelectionInfo {
+                pid: p.pid,
+                name: p.name.clone(),
+                memory_bytes: p.memory_bytes,
+            })
+    };
     selection_bar::render(frame, chunks[2], selected, &app.theme);
 
     // Help overlay — rendered last to appear on top

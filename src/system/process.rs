@@ -32,6 +32,15 @@ impl fmt::Display for ProcessState {
     }
 }
 
+/// sysinfo ids only expose a Debug form (`Uid(1000)`, `Gid(20)`); keep the
+/// bare value (`1000`). Values without the wrapper (Windows SIDs) are kept.
+pub fn plain_id(raw: &str) -> String {
+    raw.strip_suffix(')')
+        .and_then(|r| r.split_once('(').map(|(_, inner)| inner))
+        .unwrap_or(raw)
+        .to_string()
+}
+
 #[derive(Clone, Debug)]
 pub struct ProcessInfo {
     pub pid: u32,
@@ -154,6 +163,14 @@ mod tests {
             priority: None,
             io_stats: None,
         }
+    }
+
+    #[test]
+    fn plain_id_strips_debug_wrapper_only() {
+        assert_eq!(plain_id("Uid(1000)"), "1000");
+        assert_eq!(plain_id("Gid(20)"), "20");
+        assert_eq!(plain_id("1000"), "1000");
+        assert_eq!(plain_id("S-1-5-18"), "S-1-5-18");
     }
 
     #[test]

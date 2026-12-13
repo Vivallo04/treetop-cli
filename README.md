@@ -73,6 +73,44 @@ cargo run --features perf-tracing -- \
 	--perf-output target/perf/perf_spans.jsonl
 ```
 
+## JSON output (scripts and AI agents)
+
+`treetop --json` takes one snapshot, prints it as JSON and exits. No terminal UI, so it works in pipes, scripts, CI and coding agents.
+
+```bash
+treetop --json --top 10                 # 10 biggest processes by memory
+treetop --json --sort cpu --top 5       # busiest processes
+treetop --json --filter node --no-cmd   # only matching processes, without command lines
+treetop --json | jq '.processes[0]'     # biggest process
+treetop --json --watch --interval-ms 5000 --top 5   # NDJSON stream, one snapshot per line
+```
+
+| Flag | Meaning |
+|---|---|
+| `--top N` | Keep the first N processes after sorting |
+| `--sort memory\|cpu\|name` | Sort order (default `memory`) |
+| `--filter TEXT` | Case-insensitive match on name or command line |
+| `--no-cmd` | Omit command lines (they can contain tokens or other secrets) |
+| `--sample-ms MS` | CPU sampling window (default 500 ms); CPU usage needs two samples |
+| `--watch` | Keep sampling; print one compact snapshot per line (NDJSON) |
+| `--interval-ms MS` | With `--watch`: time between snapshots (default 2000 ms) |
+| `--count N` | With `--watch`: stop after N snapshots |
+| `--group-by app\|user` | Also emit rolled-up `groups`: apps with their helpers and coding agents with everything they spawned, or users |
+
+The document has a `schema_version` (currently `1`); it changes only on breaking changes, and new fields may be added within a version. Top-level keys: `schema_version`, `treetop_version`, `timestamp_unix_ms`, `system` (memory, swap, CPU, load average, process count), `matched_process_count`, `truncated` and `processes`. Each process has `pid`, `ppid`, `name`, `command`, `memory_bytes`, `subtree_memory_bytes` (process plus descendants, what the treemap sizes by), `cpu_percent`, `state`, `user_id`, `group_name`, `priority`, `io_read_bytes`, `io_write_bytes` and `children`. Values the platform cannot provide are `null`. Each process also has `app`, `role` (`agent`, `mcp_server`, `language_server`, `dev_server` or `null`) and `agent_root_pid`.
+
+`treetop schema` prints the JSON Schema for this document.
+
+### MCP server
+
+`treetop mcp` runs a read-only [Model Context Protocol](https://modelcontextprotocol.io) server over stdio with six tools (`system_overview`, `top_processes`, `list_groups`, `find_processes`, `process_detail`, `process_tree`). For example, in Claude Code:
+
+```bash
+claude mcp add treetop -- treetop mcp
+```
+
+Setup for Codex, Cursor, Gemini CLI and Claude Desktop, and how grouping works, is in [docs/AGENTS.md](docs/AGENTS.md).
+
 ## Controls
 
 Default keybinds:
@@ -82,6 +120,7 @@ Default keybinds:
 - `k` / `K`: kill / force kill selected process
 - `c`: cycle color mode
 - `t`: cycle theme
+- `g`: toggle app view (helpers merged into apps, coding agents with their child processes)
 - `d`: toggle detail panel
 - `s`: cycle sort mode (memory/cpu/name)
 - `Enter` / `Esc`: zoom in / zoom out
